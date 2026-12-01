@@ -133,6 +133,8 @@ $clrAccentRed   = [System.Drawing.Color]::FromArgb(239, 68, 68)
 $script:rbacFile = Join-Path $env:ProgramData 'RDSControlCenter\rbac.json'
 $script:isFullAdmin = $false
 $script:allowedBrokers = @()
+$script:branchBrokers = @()
+$script:isDeveloper = $false
 $script:roleName = 'Branch operator'
 
 function Initialize-Rbac {
@@ -140,7 +142,7 @@ function Initialize-Rbac {
     try {
         $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
         $policy = Get-Content -LiteralPath $script:rbacFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($policy.SchemaVersion -ne 1 -or -not $policy.FullAdminSid -or -not $policy.Brokers -or -not $policy.BranchRoles) { throw 'Invalid RBAC policy' }
+        if ($policy.SchemaVersion -notin @(1, 2) -or -not $policy.FullAdminSid -or -not $policy.Brokers -or -not $policy.BranchRoles) { throw 'Invalid RBAC policy' }
         $all = @($policy.Brokers | ForEach-Object {
             $name = ([string]$_).Trim().ToLowerInvariant()
             if ($name -notmatch '^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$') { throw 'Broker must be a DNS FQDN' }
@@ -160,12 +162,22 @@ function Initialize-Rbac {
                 if ($principal.IsInRole($sid)) { $allowed += $name }
             }
         }
+        $script:branchBrokers = @($allowed | Select-Object -Unique)
+        if ($policy.SchemaVersion -eq 2) {
+            if (-not $policy.DeveloperSid) { throw 'Missing developer role SID' }
+            $devSid = New-Object System.Security.Principal.SecurityIdentifier([string]$policy.DeveloperSid)
+            if ($devSid.Value -eq $fullSid.Value -or $seen.ContainsKey($devSid.Value)) { throw 'Duplicate developer role SID' }
+            $script:isDeveloper = $principal.IsInRole($devSid)
+        }
         $script:isFullAdmin = $principal.IsInRole($fullSid)
         if ($script:isFullAdmin) {
             $script:roleName = 'Full administrator'
             $script:allowedBrokers = $all
+        } elseif ($script:isDeveloper) {
+            $script:allowedBrokers = $all
+            $script:roleName = if ($script:branchBrokers.Count -gt 0) { '1C developer + branch operator' } else { '1C developer' }
         } else {
-            $script:allowedBrokers = @($allowed | Select-Object -Unique)
+            $script:allowedBrokers = $script:branchBrokers
         }
         if ($script:allowedBrokers.Count -eq 0) { throw 'No authorized RDS farms' }
     } finally { $identity.Dispose() }
@@ -173,6 +185,16 @@ function Initialize-Rbac {
 
 function Test-AllowedBroker([string]$broker) {
     return ($script:allowedBrokers -contains $broker.Trim().ToLowerInvariant())
+}
+
+function Test-BranchOperation([string]$broker) {
+    return ($script:isFullAdmin -or ($script:branchBrokers -contains $broker))
+}
+
+function Assert-BranchOperations {
+    if ($script:isFullAdmin -or $script:branchBrokers.Count -gt 0) { return $true }
+    [void][System.Windows.Forms.MessageBox]::Show('Operation is restricted to branch or full administrators.', 'Access denied', 'OK', 'Warning')
+    return $false
 }
 
 function Assert-FullAdmin {
@@ -602,6 +624,9 @@ $miOpenC      = $ctxMenu.Items.Add("▸  Открыть диск C`$ на сер
 $miDisconnect = $ctxMenu.Items.Add("⏸  Отключить сеанс — Disconnect (F10)")
 $miLogoff     = $ctxMenu.Items.Add("✖  Сбросить сеанс — Logoff (F11)")
 $grid.ContextMenuStrip = $ctxMenu
+if (-not $script:isFullAdmin -and $script:branchBrokers.Count -eq 0) {
+    foreach ($control in @($btnDisconnect, $btnLogoff, $btnExport, $miDisconnect, $miLogoff)) { $control.Enabled = $false }
+}
 if (-not $script:isFullAdmin) {
     foreach ($control in @($btnNodes, $btnCollections, $btnFSLogix, $btnProcesses, $btnSettings, $miNodesMgr, $miColGroups, $miNodeAllow, $miNodeDrain, $miFSLogix, $miProcesses, $miOpenC, $cardBrokers, $cardFslogix)) { $control.Enabled = $false }
     $cardFslogix.ValueText = 'Restricted'
@@ -2381,6 +2406,13 @@ $btnProcesses.Add_Click($ShowUserProcesses)
 $miProcesses.Add_Click($ShowUserProcesses)
 
 $DoDisconnect = {
+    if (-not (Assert-BranchOperations)) { return }
+    foreach ($selected in $grid.SelectedRows) {
+        if (-not (Test-BranchOperation ([string]$selected.Cells['BrokerHost'].Value))) {
+            [void][System.Windows.Forms.MessageBox]::Show('Selection contains a farm outside your administrative scope.', 'Access denied', 'OK', 'Warning')
+            return
+        }
+    }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $count = $grid.SelectedRows.Count
     if ([System.Windows.Forms.MessageBox]::Show("Отключить выбранные сессии ($count шт.)?`nПрограммы пользователей останутся запущенными.", "Отключение (F10)", "YesNo", "Question") -eq "Yes") {
@@ -2402,6 +2434,13 @@ $btnDisconnect.Add_Click($DoDisconnect)
 $miDisconnect.Add_Click($DoDisconnect)
 
 $DoLogoff = {
+    if (-not (Assert-BranchOperations)) { return }
+    foreach ($selected in $grid.SelectedRows) {
+        if (-not (Test-BranchOperation ([string]$selected.Cells['BrokerHost'].Value))) {
+            [void][System.Windows.Forms.MessageBox]::Show('Selection contains a farm outside your administrative scope.', 'Access denied', 'OK', 'Warning')
+            return
+        }
+    }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $count = $grid.SelectedRows.Count
     if ([System.Windows.Forms.MessageBox]::Show("Принудительно сбросить выбранные сессии ($count шт.)?`nНесохраненные данные будут потеряны!", "Сброс сессий (F11)", "YesNo", "Warning") -eq "Yes") {
@@ -2461,6 +2500,7 @@ $miOpenC.Add_Click({
 })
 
 $DoExportCsv = {
+    if (-not (Assert-BranchOperations)) { return }
     if (-not $script:table -or $script:table.DefaultView.Count -eq 0) { return }
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Filter = "CSV файл (*.csv)|*.csv"
@@ -2468,6 +2508,7 @@ $DoExportCsv = {
     if ($sfd.ShowDialog() -eq "OK") {
         $lines = @("Ферма;IP брокера;Логин;ФИО;Отдел;Сервер RDSH;Статус;ID;Время входа;Простой (мин)")
         foreach ($drv in $script:table.DefaultView) {
+            if (-not (Test-BranchOperation ([string]$drv['BrokerHost']))) { continue }
             $lines += "$($drv['Ферма']);$($drv['IP брокера']);$($drv['Логин']);$($drv['ФИО (AD)']);$($drv['Отдел / Должность']);$($drv['Сервер RDSH']);$($drv['Статус']);$($drv['ID']);$($drv['Время входа']);$($drv['Простой (мин)'])"
         }
         $lines | Set-Content -Path $sfd.FileName -Encoding UTF8
