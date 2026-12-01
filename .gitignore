@@ -11,3 +11,8 @@
 .vscode/
 .idea/
 Thumbs.db
+
+# Private deployment policy (never commit real infrastructure)
+rbac.json
+settings.json
+infrastructure.json
