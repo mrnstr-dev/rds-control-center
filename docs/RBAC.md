@@ -9,3 +9,7 @@ Build using `build.ps1` in Windows PowerShell. Syntax parsing is performed befor
 ## Developer role (schema 2)
 
 Set `DeveloperSid` to the dedicated developer security group SID. This role grants all configured farms for session list, shadow and messaging, but no disconnect, logoff or export. If a user also belongs to a branch role, those extra operations are restricted to the branch scope. Full administrators retain all operations. Schema 1 remains supported without the developer role. Do not grant developers local administrator rights merely for client functionality. Existing local admin privileges override client restrictions and must be reviewed separately. Verify actual RDS permissions and broker enumeration under non-admin accounts before production deployment.
+
+## Schema 3 (WTS preview)
+
+Schema 3 is required: configure `Farms` as broker FQDN and unique RDSH FQDN list per broker. The client enumerates WTS sessions directly under the caller's Windows identity; no broker admin rights or elevation. Session operations check configured host and live user/domain/logon identity. Logoff is temporarily full-admin only pending Reset permission testing. No old policy is accepted by this preview. WTS calls and WinForms build require Windows validation. An enumeration failure is not proof of access denial or an empty farm. F4/F6/F7/F8 remain full-admin only. Never commit production policy.

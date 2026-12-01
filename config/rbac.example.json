@@ -1,5 +1,5 @@
 {
-  "SchemaVersion": 2,
+  "SchemaVersion": 3,
   "FullAdminSid": "S-1-5-21-111111111-222222222-333333333-1001",
   "Brokers": [
     "broker-a.example.invalid",
@@ -13,5 +13,19 @@
       ]
     }
   ],
-  "DeveloperSid": "S-1-5-21-111111111-222222222-333333333-1003"
+  "DeveloperSid": "S-1-5-21-111111111-222222222-333333333-1003",
+  "Farms": [
+    {
+      "Broker": "broker-a.example.invalid",
+      "Hosts": [
+        "host-1.example.invalid"
+      ]
+    },
+    {
+      "Broker": "broker-b.example.invalid",
+      "Hosts": [
+        "host-2.example.invalid"
+      ]
+    }
+  ]
 }

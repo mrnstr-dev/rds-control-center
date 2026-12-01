@@ -130,10 +130,99 @@ $clrAccentPurp  = [System.Drawing.Color]::FromArgb(168, 85, 247)
 $clrAccentRed   = [System.Drawing.Color]::FromArgb(239, 68, 68)
 
 # --- RBAC policy (local configuration; server permissions remain authoritative) ---
+$wtsSource = @'
+using System;
+
+// Native WTS API; no elevation, alternate credentials or permission bypass.
+public static class RdsWts {
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct Entry { public int Id; public IntPtr Name; public int State; }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+    private struct Info {
+        public int State, Id, InBytes, OutBytes, InFrames, OutFrames, InCompressed, OutCompressed;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst=32)] public string Station;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst=17)] public string Domain;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst=21)] public string User;
+        public long Connect, Disconnect, LastInput, Logon, Current;
+    }
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr WTSOpenServerW(string host);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll")] private static extern void WTSCloseServer(IntPtr h);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(IntPtr p);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", SetLastError=true)] private static extern bool WTSEnumerateSessionsW(IntPtr h, int r, int v, out IntPtr p, out int n);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", SetLastError=true)] private static extern bool WTSQuerySessionInformationW(IntPtr h, int id, int cls, out IntPtr p, out int n);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", SetLastError=true)] private static extern bool WTSDisconnectSession(IntPtr h, int id, bool wait);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", SetLastError=true)] private static extern bool WTSLogoffSession(IntPtr h, int id, bool wait);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+    private static extern bool WTSSendMessageW(IntPtr h, int id, string title, int titleBytes, string msg, int msgBytes, int style, int timeout, out int response, bool wait);
+    public sealed class Session {
+        public int Id {get;set;} public int State {get;set;} public string User {get;set;} public string Domain {get;set;}
+        public DateTime Logon {get;set;} public int Idle {get;set;}
+    }
+    private static System.ComponentModel.Win32Exception Error() { return new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()); }
+    private static IntPtr Open(string host) { IntPtr h=WTSOpenServerW(host); if(h==IntPtr.Zero) throw Error(); return h; }
+    private static string Text(IntPtr h,int id,int cls) {
+        IntPtr p; int n;
+        if(!WTSQuerySessionInformationW(h,id,cls,out p,out n)) throw Error();
+        try { return p==IntPtr.Zero || n<2 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUni(p,n/2).TrimEnd('\0'); }
+        finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); }
+    }
+    private static Session Read(IntPtr h,int id) {
+        string user=Text(h,id,5); if(String.IsNullOrWhiteSpace(user)) return null;
+        string domain=Text(h,id,7);
+        IntPtr p; int n;
+        if(!WTSQuerySessionInformationW(h,id,24,out p,out n)) throw Error();
+        try {
+            if(p==IntPtr.Zero || n<System.Runtime.InteropServices.Marshal.SizeOf(typeof(Info))) throw new InvalidOperationException("Invalid WTS information size");
+            Info i=(Info)System.Runtime.InteropServices.Marshal.PtrToStructure(p,typeof(Info));
+            if(i.Id!=id || i.Logon<=0) throw new InvalidOperationException("Invalid WTS session identity");
+            double idle=i.LastInput>0 && i.Current>=i.LastInput ? (i.Current-i.LastInput)/600000000.0 : -1;
+            return new Session { Id=id, State=i.State, User=user, Domain=domain, Logon=DateTime.FromFileTime(i.Logon), Idle=idle>=0 && idle<=Int32.MaxValue ? (int)idle : -1 };
+        } finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); }
+    }
+    public static Session[] List(string host) {
+        IntPtr h=Open(host), p=IntPtr.Zero;
+        try {
+            int n; if(!WTSEnumerateSessionsW(h,0,1,out p,out n)) throw Error();
+            var list=new System.Collections.Generic.List<Session>();
+            int size=System.Runtime.InteropServices.Marshal.SizeOf(typeof(Entry));
+            for(int j=0;j<n;j++) {
+                Entry e=(Entry)System.Runtime.InteropServices.Marshal.PtrToStructure(IntPtr.Add(p,j*size),typeof(Entry));
+                if(e.Id<=0 || (e.State!=0 && e.State!=1 && e.State!=4)) continue;
+                Session x=Read(h,e.Id); if(x!=null) list.Add(x);
+            }
+            return list.ToArray();
+        } finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); WTSCloseServer(h); }
+    }
+    private static void Check(IntPtr h,int id,string user,string domain,DateTime logon) {
+        Session x=Read(h,id);
+        if(x==null || !String.Equals(x.User,user,StringComparison.OrdinalIgnoreCase) || !String.Equals(x.Domain,domain,StringComparison.OrdinalIgnoreCase) || x.Logon!=logon)
+            throw new InvalidOperationException("Session changed; refresh the list.");
+    }
+    public static void Validate(string host,int id,string user,string domain,DateTime logon) {
+        IntPtr h=Open(host); try { Check(h,id,user,domain,logon); } finally { WTSCloseServer(h); }
+    }
+    public static void Act(string host,int id,string user,string domain,DateTime logon,string operation,string msg) {
+        IntPtr h=Open(host);
+        try {
+            Check(h,id,user,domain,logon);
+            bool ok;
+            if(operation=="disconnect") ok=WTSDisconnectSession(h,id,true);
+            else if(operation=="logoff") ok=WTSLogoffSession(h,id,true);
+            else if(operation=="message") { int response; string title="RDS Administration"; ok=WTSSendMessageW(h,id,title,title.Length*2,msg,msg.Length*2,0,60,out response,false); }
+            else throw new ArgumentException("Unknown operation");
+            if(!ok) throw Error();
+        } finally { WTSCloseServer(h); }
+    }
+}
+'@
+Add-Type -TypeDefinition $wtsSource -ErrorAction Stop
+
 $script:rbacFile = Join-Path $env:ProgramData 'RDSControlCenter\rbac.json'
 $script:isFullAdmin = $false
 $script:allowedBrokers = @()
 $script:branchBrokers = @()
+$script:hostsByBroker = @{}
 $script:isDeveloper = $false
 $script:roleName = 'Branch operator'
 
@@ -142,12 +231,24 @@ function Initialize-Rbac {
     try {
         $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
         $policy = Get-Content -LiteralPath $script:rbacFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($policy.SchemaVersion -notin @(1, 2) -or -not $policy.FullAdminSid -or -not $policy.Brokers -or -not $policy.BranchRoles) { throw 'Invalid RBAC policy' }
+        if ($policy.SchemaVersion -ne 3 -or -not $policy.FullAdminSid -or -not $policy.Brokers -or -not $policy.BranchRoles) { throw 'Invalid RBAC policy' }
         $all = @($policy.Brokers | ForEach-Object {
             $name = ([string]$_).Trim().ToLowerInvariant()
             if ($name -notmatch '^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$') { throw 'Broker must be a DNS FQDN' }
             $name
         } | Select-Object -Unique)
+        $seenHosts = @{}
+        foreach ($broker in $all) {
+            $entry = @($policy.Farms | Where-Object { $_.Broker -eq $broker })
+            if ($entry.Count -ne 1 -or -not $entry[0].Hosts) { throw 'Missing farm host mapping' }
+            $hosts = @($entry[0].Hosts | ForEach-Object {
+                $name = ([string]$_).Trim().ToLowerInvariant()
+                if ($name -notmatch '^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$' -or $seenHosts.ContainsKey($name)) { throw 'Invalid or duplicate RDSH host' }
+                $seenHosts[$name] = $true
+                $name
+            })
+            $script:hostsByBroker[$broker] = $hosts
+        }
         $fullSid = New-Object System.Security.Principal.SecurityIdentifier([string]$policy.FullAdminSid)
         $allowed = @()
         $seen = @{}
@@ -163,7 +264,7 @@ function Initialize-Rbac {
             }
         }
         $script:branchBrokers = @($allowed | Select-Object -Unique)
-        if ($policy.SchemaVersion -eq 2) {
+        if ($policy.SchemaVersion -eq 3) {
             if (-not $policy.DeveloperSid) { throw 'Missing developer role SID' }
             $devSid = New-Object System.Security.Principal.SecurityIdentifier([string]$policy.DeveloperSid)
             if ($devSid.Value -eq $fullSid.Value -or $seen.ContainsKey($devSid.Value)) { throw 'Duplicate developer role SID' }
@@ -209,15 +310,8 @@ function Test-SelectedSession($row) {
         $hostName = [string]$row.Cells['HostServerFQDN'].Value
         $sessionId = [int]$row.Cells['ID'].Value
         if (-not (Test-AllowedBroker $broker) -or $sessionId -le 0 -or $hostName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*(\.[a-zA-Z0-9][a-zA-Z0-9-]*)+$') { throw 'Invalid session scope' }
-        if (-not $script:isFullAdmin) {
-            Import-Module RemoteDesktop -ErrorAction Stop
-            $live = @(Get-RDUserSession -ConnectionBroker $broker -ErrorAction Stop | Where-Object {
-                $_.HostServer -eq $hostName -and $_.UnifiedSessionId -eq $sessionId -and $_.UserName -eq [string]$row.Cells['Логин'].Value -and
-                $null -ne $_.CreateTime -and $row.Cells['Время входа'].Value -ne [DBNull]::Value -and
-                ([datetime]$_.CreateTime -eq [datetime]$row.Cells['Время входа'].Value)
-            })
-            if ($live.Count -ne 1) { throw 'Session no longer matches broker, host, user and logon time' }
-        }
+        if ($script:hostsByBroker[$broker] -notcontains $hostName) { throw 'Host outside configured farm' }
+        [RdsWts]::Validate($hostName,$sessionId,[string]$row.Cells['Логин'].Value,[string]$row.Cells['WtsDomain'].Value,[datetime]$row.Cells['Время входа'].Value)
         return $true
     } catch {
         [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Session validation failed', 'OK', 'Warning')
@@ -624,6 +718,7 @@ $miOpenC      = $ctxMenu.Items.Add("▸  Открыть диск C`$ на сер
 $miDisconnect = $ctxMenu.Items.Add("⏸  Отключить сеанс — Disconnect (F10)")
 $miLogoff     = $ctxMenu.Items.Add("✖  Сбросить сеанс — Logoff (F11)")
 $grid.ContextMenuStrip = $ctxMenu
+if (-not $script:isFullAdmin) { $btnLogoff.Enabled = $false; $miLogoff.Enabled = $false }
 if (-not $script:isFullAdmin -and $script:branchBrokers.Count -eq 0) {
     foreach ($control in @($btnDisconnect, $btnLogoff, $btnExport, $miDisconnect, $miLogoff)) { $control.Enabled = $false }
 }
@@ -2111,79 +2206,19 @@ $cardFslogix.Add_Click($ShowFSLogixManager)
 
 # --- ПАРАЛЛЕЛЬНЫЙ ОПРОС БРОКЕРОВ ---
 $brokerWorkerScript = {
-    param([string]$brokerHost)
-
-    $result = [PSCustomObject]@{
-        Broker   = $brokerHost
-        Short    = $brokerHost.Split('.')[0]
-        IP       = ""
-        Online   = $false
-        Sessions = @()
-    }
-
-    try {
-        $ips = [System.Net.Dns]::GetHostAddresses($brokerHost) | Where-Object { $_.AddressFamily -eq 'InterNetwork' }
-        if ($ips) { $result.IP = $ips[0].IPAddressToString }
-    } catch { return $result }
-
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    try {
-        $async = $tcp.BeginConnect($brokerHost, 135, $null, $null)
-        $ok = $async.AsyncWaitHandle.WaitOne(400, $false)
-        if (-not $ok) { return $result }
-        $tcp.EndConnect($async)
-    } catch { return $result }
-    finally { $tcp.Close() }
-
-    try {
-        Import-Module RemoteDesktop -ErrorAction Stop
-        $rawSessions = Get-RDUserSession -ConnectionBroker $brokerHost -ErrorAction Stop
-        $result.Online = $true
-
-        if ($rawSessions) {
-            $parsedList = New-Object System.Collections.Generic.List[object]
-            foreach ($s in $rawSessions) {
-                $dt = [DBNull]::Value
-                if ($s.CreateTime) {
-                    if ($s.CreateTime -is [datetime]) { $dt = $s.CreateTime }
-                    else {
-                        $p = [datetime]::MinValue
-                        if ([datetime]::TryParse([string]$s.CreateTime, [ref]$p)) { $dt = $p }
-                    }
-                }
-
-                $idle = 0
-                if ($null -ne $s.IdleTime -and $s.IdleTime -ne "") {
-                    if ($s.IdleTime -is [System.TimeSpan]) { $idle = [int][Math]::Floor($s.IdleTime.TotalMinutes) }
-                    elseif ($s.IdleTime -as [double] -ne $null) { $idle = [int][Math]::Floor(([double]$s.IdleTime) / 60000) }
-                    else {
-                        $ts = [TimeSpan]::Zero
-                        if ([TimeSpan]::TryParse([string]$s.IdleTime, [ref]$ts)) { $idle = [int][Math]::Floor($ts.TotalMinutes) }
-                    }
-                }
-
-                $rawState = [string]$s.SessionState
-                $ruState = switch ($rawState) {
-                    "STATE_ACTIVE"       { "Активен" }
-                    "STATE_CONNECTED"    { "Подключен" }
-                    "STATE_DISCONNECTED" { "Отключен" }
-                    default              { $rawState }
-                }
-
-                $parsedList.Add([PSCustomObject]@{
-                    UserName       = [string]$s.UserName
-                    HostShort      = [string]$s.HostServer.Split('.')[0]
-                    HostServerFQDN = [string]$s.HostServer
-                    SessionState   = $ruState
-                    SessionID      = [int]$s.UnifiedSessionId
-                    CreateTime     = $dt
-                    IdleMinutes    = $idle
-                })
+    param([string]$brokerHost, [string[]]$hosts)
+    $result = [PSCustomObject]@{ Broker=$brokerHost; Short=$brokerHost.Split('.')[0]; IP=''; Online=$false; Sessions=@(); Errors=@() }
+    try { $result.IP = ([System.Net.Dns]::GetHostAddresses($brokerHost) | Where-Object AddressFamily -eq InterNetwork | Select-Object -First 1).IPAddressToString } catch {}
+    foreach ($hostName in $hosts) {
+        try {
+            $sessions = @([RdsWts]::List($hostName))
+            $result.Online = $true
+            foreach ($x in $sessions) {
+                $state = switch ($x.State) { 0 {'Активен'} 1 {'Подключен'} 4 {'Отключен'} }
+                $result.Sessions += [PSCustomObject]@{ UserName=$x.User; Domain=$x.Domain; HostShort=$hostName.Split('.')[0]; HostServerFQDN=$hostName; SessionState=$state; SessionID=$x.Id; CreateTime=$x.Logon; IdleMinutes=$x.Idle }
             }
-            $result.Sessions = $parsedList
-        }
-    } catch {}
-
+        } catch { $result.Errors += "$hostName : $($_.Exception.Message)" }
+    }
     return $result
 }
 
@@ -2238,7 +2273,7 @@ $StartLoadSessions = {
     foreach ($b in $script:candidateBrokers) {
         $ps = [powershell]::Create()
         $ps.RunspacePool = $script:runspacePool
-        [void]$ps.AddScript($brokerWorkerScript).AddArgument($b)
+        [void]$ps.AddScript($brokerWorkerScript).AddArgument($b).AddArgument([string[]]$script:hostsByBroker[$b])
         $script:jobs += [PSCustomObject]@{
             PS     = $ps
             Handle = $ps.BeginInvoke()
@@ -2270,6 +2305,8 @@ $script:timer.Add_Tick({
     [void]$newTable.Columns.Add("Простой (мин)", [int])
     [void]$newTable.Columns.Add("BrokerHost", [string])
     [void]$newTable.Columns.Add("HostServerFQDN", [string])
+    [void]$newTable.Columns.Add("WtsDomain", [string])
+    $pollErrors = @()
 
     $onlineCount = 0
     $activeCount = 0
@@ -2282,12 +2319,14 @@ $script:timer.Add_Tick({
         try {
             $res = $job.PS.EndInvoke($job.Handle) | Select-Object -First 1
             if ($res -and (Test-AllowedBroker ([string]$res.Broker))) {
+                $pollErrors += @($res.Errors)
                 if ($res.IP -and ($i + 1) -lt $cbBrokers.Items.Count) {
                     $cbBrokers.Items[$i + 1] = "$($res.Short) ($($res.IP))"
                 }
                 if ($res.Online) {
                     $onlineCount++
                     foreach ($s in $res.Sessions) {
+                        if ($script:hostsByBroker[$res.Broker] -notcontains $s.HostServerFQDN) { continue }
                         $ad = Get-AdUserInfo $s.UserName
                         if ($s.SessionState -eq "Активен") { $activeCount++ } else { $discCount++ }
 
@@ -2304,6 +2343,7 @@ $script:timer.Add_Tick({
                         $row["Простой (мин)"]     = $s.IdleMinutes
                         $row["BrokerHost"]        = $res.Broker
                         $row["HostServerFQDN"]    = $s.HostServerFQDN
+                        $row["WtsDomain"] = $s.Domain
                         $newTable.Rows.Add($row)
                     }
                 }
@@ -2325,7 +2365,7 @@ $script:timer.Add_Tick({
     $script:table = $newTable
     $grid.DataSource = $script:table.DefaultView
 
-    foreach ($hiddenCol in @("BrokerHost", "HostServerFQDN")) {
+    foreach ($hiddenCol in @("BrokerHost", "HostServerFQDN", "WtsDomain")) {
         if ($grid.Columns.Contains($hiddenCol)) { $grid.Columns[$hiddenCol].Visible = $false }
     }
     if ($grid.Columns.Contains("Время входа")) {
@@ -2345,6 +2385,7 @@ $script:timer.Add_Tick({
     $script:isLoading = $false
 
     & $ApplyFilters
+    if ($pollErrors.Count -gt 0) { $lblStatus.Text += " | WTS errors: " + ($pollErrors -join "; ") }
 })
 
 # --- ОБРАБОТЧИКИ СОБЫТИЙ И ДЕЙСТВИЙ ---
@@ -2416,13 +2457,12 @@ $DoDisconnect = {
     if ($grid.SelectedRows.Count -eq 0) { return }
     $count = $grid.SelectedRows.Count
     if ([System.Windows.Forms.MessageBox]::Show("Отключить выбранные сессии ($count шт.)?`nПрограммы пользователей останутся запущенными.", "Отключение (F10)", "YesNo", "Question") -eq "Yes") {
-        Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
             if (-not (Test-SelectedSession $r)) { continue }
             $sessId     = [int]$r.Cells["ID"].Value
             $hostServer = $r.Cells["HostServerFQDN"].Value
             try {
-                Disconnect-RDUser -HostServer $hostServer -UnifiedSessionId $sessId -Force -ErrorAction Stop
+                [RdsWts]::Act($hostServer,$sessId,[string]$r.Cells['Логин'].Value,[string]$r.Cells['WtsDomain'].Value,[datetime]$r.Cells['Время входа'].Value,'disconnect','')
             } catch {
                 [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Disconnect failed", "OK", "Error")
             }
@@ -2434,7 +2474,7 @@ $btnDisconnect.Add_Click($DoDisconnect)
 $miDisconnect.Add_Click($DoDisconnect)
 
 $DoLogoff = {
-    if (-not (Assert-BranchOperations)) { return }
+    if (-not (Assert-FullAdmin)) { return }
     foreach ($selected in $grid.SelectedRows) {
         if (-not (Test-BranchOperation ([string]$selected.Cells['BrokerHost'].Value))) {
             [void][System.Windows.Forms.MessageBox]::Show('Selection contains a farm outside your administrative scope.', 'Access denied', 'OK', 'Warning')
@@ -2444,14 +2484,13 @@ $DoLogoff = {
     if ($grid.SelectedRows.Count -eq 0) { return }
     $count = $grid.SelectedRows.Count
     if ([System.Windows.Forms.MessageBox]::Show("Принудительно сбросить выбранные сессии ($count шт.)?`nНесохраненные данные будут потеряны!", "Сброс сессий (F11)", "YesNo", "Warning") -eq "Yes") {
-        Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
             if (-not (Test-SelectedSession $r)) { continue }
             $sessId     = [int]$r.Cells["ID"].Value
             $hostServer = $r.Cells["HostServerFQDN"].Value
             $broker     = $r.Cells["BrokerHost"].Value
             try {
-                Invoke-RDUserLogoff -HostServer $hostServer -UnifiedSessionId $sessId -Force -ErrorAction Stop
+                [RdsWts]::Act($hostServer,$sessId,[string]$r.Cells['Логин'].Value,[string]$r.Cells['WtsDomain'].Value,[datetime]$r.Cells['Время входа'].Value,'logoff','')
             } catch {
                 [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Logoff failed", "OK", "Error")
             }
@@ -2467,13 +2506,12 @@ $DoSendMessage = {
     $count = $grid.SelectedRows.Count
     $msg = [Microsoft.VisualBasic.Interaction]::InputBox("Введите текст сообщения для выбранных пользователей ($count шт.):", "Отправка сообщения (F9)", "Уважаемые коллеги, пожалуйста, сохраните работу.")
     if ($msg) {
-        Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
             if (-not (Test-SelectedSession $r)) { continue }
             $sessId = [int]$r.Cells["ID"].Value
             $hostServer = $r.Cells["HostServerFQDN"].Value
             try {
-                Send-RDUserMessage -HostServer $hostServer -UnifiedSessionId $sessId -MessageTitle "Сообщение от Администратора" -MessageBody $msg -ErrorAction Stop
+                [RdsWts]::Act($hostServer,$sessId,[string]$r.Cells['Логин'].Value,[string]$r.Cells['WtsDomain'].Value,[datetime]$r.Cells['Время входа'].Value,'message',$msg)
             } catch {
                 [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Message failed", "OK", "Error")
             }
