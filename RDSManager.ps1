@@ -718,7 +718,6 @@ $miOpenC      = $ctxMenu.Items.Add("▸  Открыть диск C`$ на сер
 $miDisconnect = $ctxMenu.Items.Add("⏸  Отключить сеанс — Disconnect (F10)")
 $miLogoff     = $ctxMenu.Items.Add("✖  Сбросить сеанс — Logoff (F11)")
 $grid.ContextMenuStrip = $ctxMenu
-if (-not $script:isFullAdmin) { $btnLogoff.Enabled = $false; $miLogoff.Enabled = $false }
 if (-not $script:isFullAdmin -and $script:branchBrokers.Count -eq 0) {
     foreach ($control in @($btnDisconnect, $btnLogoff, $btnExport, $miDisconnect, $miLogoff)) { $control.Enabled = $false }
 }
@@ -2061,9 +2060,9 @@ function Start-SilentShadow([bool]$withControl) {
 
     # Shadow consent policy is managed by server GPO, not by the client.
     $args = if ($withControl) {
-        "/shadow:$sessId /v:$hostServer /control"
+        "/shadow:$sessId /v:$hostServer /control /noConsentPrompt"
     } else {
-        "/shadow:$sessId /v:$hostServer"
+        "/shadow:$sessId /v:$hostServer /noConsentPrompt"
     }
     Start-Process "mstsc.exe" -ArgumentList $args
 }
@@ -2474,7 +2473,7 @@ $btnDisconnect.Add_Click($DoDisconnect)
 $miDisconnect.Add_Click($DoDisconnect)
 
 $DoLogoff = {
-    if (-not (Assert-FullAdmin)) { return }
+    if (-not (Assert-BranchOperations)) { return }
     foreach ($selected in $grid.SelectedRows) {
         if (-not (Test-BranchOperation ([string]$selected.Cells['BrokerHost'].Value))) {
             [void][System.Windows.Forms.MessageBox]::Show('Selection contains a farm outside your administrative scope.', 'Access denied', 'OK', 'Warning')
