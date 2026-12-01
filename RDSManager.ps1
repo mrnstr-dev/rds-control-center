@@ -176,7 +176,7 @@ public static class RdsWts {
             if(p==IntPtr.Zero || n<System.Runtime.InteropServices.Marshal.SizeOf(typeof(Info))) throw new InvalidOperationException("Invalid WTS information size");
             Info i=(Info)System.Runtime.InteropServices.Marshal.PtrToStructure(p,typeof(Info));
             if(i.Id!=id || i.Logon<=0) throw new InvalidOperationException("Invalid WTS session identity");
-            double idle=i.LastInput>0 && i.Current>=i.LastInput ? (i.Current-i.LastInput)/600000000.0 : -1;
+            double idle=i.LastInput>=i.Logon && i.Current>=i.LastInput ? (i.Current-i.LastInput)/600000000.0 : -1;
             return new Session { Id=id, State=i.State, User=user, Domain=domain, Logon=DateTime.FromFileTime(i.Logon), Idle=idle>=0 && idle<=Int32.MaxValue ? (int)idle : -1 };
         } finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); }
     }
@@ -405,7 +405,7 @@ function Get-AdUserInfo([string]$login) {
 
 # --- ГЛАВНОЕ ОКНО (С ВЕРСИЕЙ 4.2 В ЗАГОЛОВКЕ) ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "RDS & FSLogix Control Center v5.0-dev | $script:roleName"
+$form.Text = "RDS & FSLogix Control Center v5.0-dev | $script:roleName | $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 $form.Size = New-Object System.Drawing.Size(1620, 860)
 $form.MinimumSize = New-Object System.Drawing.Size(1360, 650)
 $form.StartPosition = "CenterScreen"
@@ -476,9 +476,9 @@ function New-KpiCard($title, $initVal, $subText, $accentColor) {
 $fslDisp = if ($script:fslogixHost) { $script:fslogixHost } else { "Не задан" }
 
 $cardTotal   = New-KpiCard "ВСЕГО СЕССИЙ"       "—"       "▸ Показать все сессии"                 $clrAccentBlue
-$cardActive  = New-KpiCard "АКТИВНЫЕ СЕССИИ"    "—"       "● Работают сейчас (фильтр)"            $clrAccentGreen
-$cardDisc    = New-KpiCard "ОТКЛЮЧЕННЫЕ (IDLE)" "—"       "○ Ждут переподключения"                $clrAccentAmber
-$cardBrokers = New-KpiCard "УЗЛЫ И БРОКЕРЫ"     "—"       "◈ Узлы RDSH (F4) / Коллекции (F6)"     $clrAccentPurp
+$cardActive  = New-KpiCard "АКТИВНЫЕ СЕССИИ"    "—"       "● Подключены (фильтр)"            $clrAccentGreen
+$cardDisc    = New-KpiCard "ОТКЛЮЧЕННЫЕ СЕССИИ" "—"       "○ Ждут переподключения"                $clrAccentAmber
+$cardBrokers = New-KpiCard "ОПРОШЕНО RDSH"     "—"       "◈ Узлы RDSH (F4) / Коллекции (F6)"     $clrAccentPurp
 $cardFslogix = New-KpiCard "FSLOGIX СЕРВЕР"     $fslDisp "⚡ Управление блокировками VHDX (F7)"   $clrAccentBlue
 
 $kpiGrid.Controls.Add($cardTotal,   0, 0)
@@ -582,7 +582,7 @@ $cbState.BackColor = $clrBgCard
 $cbState.ForeColor = $clrTextPrimary
 $cbState.Location = New-Object System.Drawing.Point(355, 56)
 $cbState.Size = New-Object System.Drawing.Size(165, 26)
-[void]$cbState.Items.AddRange(@("Все сессии", "Только Активные", "Только Отключенные"))
+[void]$cbState.Items.AddRange(@("Все сессии", "Подключенные", "Только Отключенные"))
 $cbState.SelectedIndex = 0
 
 $lblSearch = New-Object System.Windows.Forms.Label
@@ -1559,7 +1559,7 @@ $ShowNodesManager = {
                         $matched = @($script:table.Select("HostServerFQDN = '$($it.HostFQDN)'"))
                         $totS = $matched.Count
                         foreach ($m in $matched) {
-                            if ($m["Статус"] -eq "Активен") { $actS++ } else { $dscS++ }
+                            if ($m["Статус"] -eq "Отключен") { $dscS++ } else { $actS++ }
                         }
                     }
 
@@ -1600,7 +1600,7 @@ $ShowNodesManager = {
                     } catch {}
 
                     $matched = @($script:table.Select("HostServerFQDN = '$hFqdn'"))
-                    $actS = @($matched | Where-Object { $_["Статус"] -eq "Активен" }).Count
+                    $actS = @($matched | Where-Object { $_["Статус"] -ne "Отключен" }).Count
                     $r = $dt.NewRow()
                     $r["Ферма"]             = [string]$sr["Ферма"]
                     $r["Коллекция"]         = "RDS Farm"
@@ -1680,11 +1680,17 @@ $grid.Add_CellPainting({
         $pillY = $e.CellBounds.Y + [int](($e.CellBounds.Height - $pillH) / 2)
         $rect  = New-Object System.Drawing.Rectangle($pillX, $pillY, $pillW, $pillH)
 
-        if ($val -eq "Активен") {
+        if ($val -eq "Активен" -or $val -eq "Подключен") {
             $bgB  = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(20, 83, 45))
             $penB = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(34, 197, 94), 1)
             $txtC = [System.Drawing.Color]::FromArgb(134, 239, 172)
-            $disp = "● Активен"
+            $disp = "● $val"
+            if ($val -eq "Подключен") {
+                $bgB.Dispose(); $penB.Dispose()
+                $bgB = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(30, 58, 138))
+                $penB = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(59, 130, 246), 1)
+                $txtC = [System.Drawing.Color]::FromArgb(191, 219, 254)
+            }
         } else {
             $bgB  = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(30, 41, 59))
             $penB = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(71, 85, 105), 1)
@@ -2179,7 +2185,7 @@ $ApplyFilters = {
     }
 
     if ($cbState.SelectedIndex -eq 1) {
-        $filters += "Статус = 'Активен'"
+        $filters += "(Статус = 'Активен' OR Статус = 'Подключен')"
     } elseif ($cbState.SelectedIndex -eq 2) {
         $filters += "Статус = 'Отключен'"
     }
@@ -2206,12 +2212,13 @@ $cardFslogix.Add_Click($ShowFSLogixManager)
 # --- ПАРАЛЛЕЛЬНЫЙ ОПРОС БРОКЕРОВ ---
 $brokerWorkerScript = {
     param([string]$brokerHost, [string[]]$hosts)
-    $result = [PSCustomObject]@{ Broker=$brokerHost; Short=$brokerHost.Split('.')[0]; IP=''; Online=$false; Sessions=@(); Errors=@() }
+    $result = [PSCustomObject]@{ Broker=$brokerHost; Short=$brokerHost.Split('.')[0]; IP=''; Online=$false; HostsPolled=0; Sessions=@(); Errors=@() }
     try { $result.IP = ([System.Net.Dns]::GetHostAddresses($brokerHost) | Where-Object AddressFamily -eq InterNetwork | Select-Object -First 1).IPAddressToString } catch {}
     foreach ($hostName in $hosts) {
         try {
             $sessions = @([RdsWts]::List($hostName))
             $result.Online = $true
+            $result.HostsPolled++
             foreach ($x in $sessions) {
                 $state = switch ($x.State) { 0 {'Активен'} 1 {'Подключен'} 4 {'Отключен'} }
                 $result.Sessions += [PSCustomObject]@{ UserName=$x.User; Domain=$x.Domain; HostShort=$hostName.Split('.')[0]; HostServerFQDN=$hostName; SessionState=$state; SessionID=$x.Id; CreateTime=$x.Logon; IdleMinutes=$x.Idle }
@@ -2308,6 +2315,9 @@ $script:timer.Add_Tick({
     $pollErrors = @()
 
     $onlineCount = 0
+    $polledHosts = 0
+    $totalHosts = 0
+    foreach ($b in $script:candidateBrokers) { $totalHosts += @($script:hostsByBroker[$b]).Count }
     $activeCount = 0
     $discCount   = 0
 
@@ -2319,6 +2329,7 @@ $script:timer.Add_Tick({
             $res = $job.PS.EndInvoke($job.Handle) | Select-Object -First 1
             if ($res -and (Test-AllowedBroker ([string]$res.Broker))) {
                 $pollErrors += @($res.Errors)
+                $polledHosts += [int]$res.HostsPolled
                 if ($res.IP -and ($i + 1) -lt $cbBrokers.Items.Count) {
                     $cbBrokers.Items[$i + 1] = "$($res.Short) ($($res.IP))"
                 }
@@ -2327,7 +2338,7 @@ $script:timer.Add_Tick({
                     foreach ($s in $res.Sessions) {
                         if ($script:hostsByBroker[$res.Broker] -notcontains $s.HostServerFQDN) { continue }
                         $ad = Get-AdUserInfo $s.UserName
-                        if ($s.SessionState -eq "Активен") { $activeCount++ } else { $discCount++ }
+                        if ($s.SessionState -eq "Отключен") { $discCount++ } else { $activeCount++ }
 
                         $row = $newTable.NewRow()
                         $row["Ферма"]             = $res.Short
@@ -2339,7 +2350,7 @@ $script:timer.Add_Tick({
                         $row["Статус"]            = $s.SessionState
                         $row["ID"]                = $s.SessionID
                         $row["Время входа"]       = $s.CreateTime
-                        $row["Простой (мин)"]     = $s.IdleMinutes
+                        if ($s.IdleMinutes -ge 0) { $row["Простой (мин)"] = $s.IdleMinutes } else { $row["Простой (мин)"] = [DBNull]::Value }
                         $row["BrokerHost"]        = $res.Broker
                         $row["HostServerFQDN"]    = $s.HostServerFQDN
                         $row["WtsDomain"] = $s.Domain
@@ -2347,7 +2358,7 @@ $script:timer.Add_Tick({
                     }
                 }
             }
-        } catch {} finally {
+        } catch { $pollErrors += "Worker $i : $($_.Exception.Message)" } finally {
             $job.PS.Dispose()
         }
     }
@@ -2370,13 +2381,14 @@ $script:timer.Add_Tick({
     if ($grid.Columns.Contains("Время входа")) {
         $grid.Columns["Время входа"].DefaultCellStyle.Format = "dd.MM.yyyy HH:mm:ss"
     }
+    if ($grid.Columns.Contains("Простой (мин)")) { $grid.Columns["Простой (мин)"].DefaultCellStyle.NullValue = "Н/Д" }
     if ($grid.Columns.Contains("ID")) { $grid.Columns["ID"].FillWeight = 42 }
     if ($grid.Columns.Contains("Статус")) { $grid.Columns["Статус"].FillWeight = 72 }
 
     $cardTotal.ValueText   = [string]$newTable.Rows.Count; $cardTotal.Invalidate()
     $cardActive.ValueText  = [string]$activeCount;         $cardActive.Invalidate()
     $cardDisc.ValueText    = [string]$discCount;           $cardDisc.Invalidate()
-    $cardBrokers.ValueText = "$onlineCount / $($script:candidateBrokers.Count)"; $cardBrokers.Invalidate()
+    $cardBrokers.ValueText = "$polledHosts / $totalHosts"; $cardBrokers.SubText = "Ферм с ответом: $onlineCount / $($script:candidateBrokers.Count)"; $cardBrokers.Invalidate()
 
     $progressBar.Width = 0
     $btnRefresh.Enabled = $true
