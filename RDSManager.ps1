@@ -130,6 +130,85 @@ $clrAccentAmber = [System.Drawing.Color]::FromArgb(245, 158, 11)
 $clrAccentPurp  = [System.Drawing.Color]::FromArgb(168, 85, 247)
 $clrAccentRed   = [System.Drawing.Color]::FromArgb(239, 68, 68)
 
+# --- RBAC policy (local configuration; server permissions remain authoritative) ---
+$script:rbacFile = Join-Path $env:ProgramData 'RDSControlCenter\rbac.json'
+$script:isFullAdmin = $false
+$script:allowedBrokers = @()
+$script:roleName = 'Branch operator'
+
+function Initialize-Rbac {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        $policy = Get-Content -LiteralPath $script:rbacFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($policy.SchemaVersion -ne 1 -or -not $policy.FullAdminSid -or -not $policy.Brokers -or -not $policy.BranchRoles) { throw 'Invalid RBAC policy' }
+        $all = @($policy.Brokers | ForEach-Object {
+            $name = ([string]$_).Trim().ToLowerInvariant()
+            if ($name -notmatch '^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$') { throw 'Broker must be a DNS FQDN' }
+            $name
+        } | Select-Object -Unique)
+        $fullSid = New-Object System.Security.Principal.SecurityIdentifier([string]$policy.FullAdminSid)
+        $allowed = @()
+        $seen = @{}
+        foreach ($role in $policy.BranchRoles) {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier([string]$role.GroupSid)
+            if ($sid.Value -eq $fullSid.Value -or $seen.ContainsKey($sid.Value)) { throw 'Duplicate role SID' }
+            $seen[$sid.Value] = $true
+            if (-not $role.Brokers) { throw 'Empty branch scope' }
+            foreach ($broker in $role.Brokers) {
+                $name = ([string]$broker).Trim().ToLowerInvariant()
+                if ($all -notcontains $name) { throw 'Unknown broker in branch scope' }
+                if ($principal.IsInRole($sid)) { $allowed += $name }
+            }
+        }
+        $script:isFullAdmin = $principal.IsInRole($fullSid)
+        if ($script:isFullAdmin) {
+            $script:roleName = 'Full administrator'
+            $script:allowedBrokers = $all
+        } else {
+            $script:allowedBrokers = @($allowed | Select-Object -Unique)
+        }
+        if ($script:allowedBrokers.Count -eq 0) { throw 'No authorized RDS farms' }
+    } finally { $identity.Dispose() }
+}
+
+function Test-AllowedBroker([string]$broker) {
+    return ($script:allowedBrokers -contains $broker.Trim().ToLowerInvariant())
+}
+
+function Assert-FullAdmin {
+    if ($script:isFullAdmin) { return $true }
+    [void][System.Windows.Forms.MessageBox]::Show('Operation is restricted to full administrators.', 'Access denied', 'OK', 'Warning')
+    return $false
+}
+
+function Test-SelectedSession($row) {
+    try {
+        $broker = [string]$row.Cells['BrokerHost'].Value
+        $hostName = [string]$row.Cells['HostServerFQDN'].Value
+        $sessionId = [int]$row.Cells['ID'].Value
+        if (-not (Test-AllowedBroker $broker) -or $sessionId -le 0 -or $hostName -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]*(\.[a-zA-Z0-9][a-zA-Z0-9-]*)+$') { throw 'Invalid session scope' }
+        if (-not $script:isFullAdmin) {
+            Import-Module RemoteDesktop -ErrorAction Stop
+            $live = @(Get-RDUserSession -ConnectionBroker $broker -ErrorAction Stop | Where-Object {
+                $_.HostServer -eq $hostName -and $_.UnifiedSessionId -eq $sessionId -and $_.UserName -eq [string]$row.Cells['Логин'].Value -and
+                $null -ne $_.CreateTime -and $row.Cells['Время входа'].Value -ne [DBNull]::Value -and
+                ([datetime]$_.CreateTime -eq [datetime]$row.Cells['Время входа'].Value)
+            })
+            if ($live.Count -ne 1) { throw 'Session no longer matches broker, host, user and logon time' }
+        }
+        return $true
+    } catch {
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Session validation failed', 'OK', 'Warning')
+        return $false
+    }
+}
+
+try { Initialize-Rbac } catch {
+    [void][System.Windows.Forms.MessageBox]::Show("RBAC: $($_.Exception.Message)", 'Access denied', 'OK', 'Error')
+    return
+}
+
 # --- ХРАНИЛИЩЕ НАСТРОЕК ---
 $script:configDir    = Join-Path $env:APPDATA "RDSControlCenter"
 $script:settingsFile = Join-Path $script:configDir "settings.json"
@@ -157,7 +236,8 @@ function Load-AppSettings {
 }
 
 function Save-AppSettings([string[]]$brokersList, [string]$fslHost) {
-    $script:candidateBrokers = @($brokersList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+    if (-not $script:isFullAdmin) { throw 'Access denied' }
+    $script:candidateBrokers = @($brokersList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-AllowedBroker $_) } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
     $script:fslogixHost      = if ($fslHost) { $fslHost.Trim() } else { "" }
     $obj = [PSCustomObject]@{
         Brokers     = $script:candidateBrokers
@@ -167,6 +247,8 @@ function Save-AppSettings([string[]]$brokersList, [string]$fslHost) {
 }
 
 Load-AppSettings
+$script:candidateBrokers = @($script:allowedBrokers)
+if (-not $script:isFullAdmin) { $script:fslogixHost = '' }
 
 function Get-DefaultDomainPrefix {
     if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN) -and $env:USERDOMAIN -ne $env:COMPUTERNAME) {
@@ -208,7 +290,7 @@ function Get-AdUserInfo([string]$login) {
 
 # --- ГЛАВНОЕ ОКНО (С ВЕРСИЕЙ 4.2 В ЗАГОЛОВКЕ) ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "RDS & FSLogix Control Center v4.2"
+$form.Text = "RDS & FSLogix Control Center v5.0-dev | $script:roleName"
 $form.Size = New-Object System.Drawing.Size(1620, 860)
 $form.MinimumSize = New-Object System.Drawing.Size(1360, 650)
 $form.StartPosition = "CenterScreen"
@@ -521,6 +603,11 @@ $miOpenC      = $ctxMenu.Items.Add("▸  Открыть диск C`$ на сер
 $miDisconnect = $ctxMenu.Items.Add("⏸  Отключить сеанс — Disconnect (F10)")
 $miLogoff     = $ctxMenu.Items.Add("✖  Сбросить сеанс — Logoff (F11)")
 $grid.ContextMenuStrip = $ctxMenu
+if (-not $script:isFullAdmin) {
+    foreach ($control in @($btnNodes, $btnCollections, $btnFSLogix, $btnProcesses, $btnSettings, $miNodesMgr, $miColGroups, $miNodeAllow, $miNodeDrain, $miFSLogix, $miProcesses, $miOpenC, $cardBrokers, $cardFslogix)) { $control.Enabled = $false }
+    $cardFslogix.ValueText = 'Restricted'
+    $cardFslogix.SubText = 'Full administrators only'
+}
 
 $form.Controls.AddRange(@($gridPanel, $toolPanel, $dashboardPanel, $statusPanel))
 
@@ -672,6 +759,7 @@ function Select-AdGroupsDialog([System.Windows.Forms.Form]$parentForm) {
 
 # --- МОДУЛЬ УПРАВЛЕНИЯ ГРУППАМИ ДОСТУПА К КОЛЛЕКЦИЯМ (F6) ---
 $ShowCollectionGroupsManager = {
+    if (-not (Assert-FullAdmin)) { return }
     if ($script:candidateBrokers.Count -eq 0) {
         & $ShowSettingsDialog
         return
@@ -989,6 +1077,7 @@ $ShowCollectionGroupsManager = {
 
 # --- ОКНО НАСТРОЕК ИНФРАСТРУКТУРЫ (F12) ---
 $ShowSettingsDialog = {
+    if (-not (Assert-FullAdmin)) { return }
     $sForm = New-Object System.Windows.Forms.Form
     $sForm.Text = "Настройки инфраструктуры — Брокеры RDS и Сервер FSLogix"
     $sForm.Size = New-Object System.Drawing.Size(620, 490)
@@ -1097,6 +1186,7 @@ $ShowSettingsDialog = {
 
 # --- ФУНКЦИЯ ИЗМЕНЕНИЯ СТАТУСА ПОДКЛЮЧЕНИЙ К УЗЛУ RDSH ---
 function Set-RdsNodeDrainState([string]$brokerFqdn, [string]$rdshFqdn, [string]$newState) {
+    if (-not (Assert-FullAdmin) -or -not (Test-AllowedBroker $brokerFqdn)) { return $false }
     Ensure-RDModule
     $applied = $false
     try {
@@ -1129,6 +1219,7 @@ function Set-RdsNodeDrainState([string]$brokerFqdn, [string]$rdshFqdn, [string]$
 
 # --- МОДУЛЬ УПРАВЛЕНИЯ УЗЛАМИ СЕАНСОВ RDSH (F4) ---
 $ShowNodesManager = {
+    if (-not (Assert-FullAdmin)) { return }
     if ($script:candidateBrokers.Count -eq 0) {
         & $ShowSettingsDialog
         return
@@ -1617,6 +1708,7 @@ function Invoke-RemoteSsh([string]$targetHost, [string]$remoteBashCmd, [System.M
 
 # --- ОКНО УПРАВЛЕНИЯ FSLOGIX (F7) ---
 $ShowFSLogixManager = {
+    if (-not (Assert-FullAdmin)) { return }
     $initialUser = ""
     if ($grid.SelectedRows.Count -gt 0) {
         $initialUser = [string]$grid.SelectedRows[0].Cells["Логин"].Value
@@ -1844,28 +1936,22 @@ $ShowFSLogixManager = {
 function Start-SilentShadow([bool]$withControl) {
     if ($grid.SelectedRows.Count -eq 0) { return }
     $row        = $grid.SelectedRows[0]
+    if (-not (Test-SelectedSession $row)) { return }
     $sessId     = $row.Cells["ID"].Value
     $hostServer = $row.Cells["HostServerFQDN"].Value
 
-    try {
-        $reg = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $hostServer)
-        $key = $reg.CreateSubKey("SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services")
-        if ($key.GetValue("Shadow") -ne 2) {
-            $key.SetValue("Shadow", 2, [Microsoft.Win32.RegistryValueKind]::DWord)
-        }
-        $key.Close(); $reg.Close()
-    } catch {}
-
+    # Shadow consent policy is managed by server GPO, not by the client.
     $args = if ($withControl) {
-        "/shadow:$sessId /v:$hostServer /control /noConsentPrompt"
+        "/shadow:$sessId /v:$hostServer /control"
     } else {
-        "/shadow:$sessId /v:$hostServer /noConsentPrompt"
+        "/shadow:$sessId /v:$hostServer"
     }
     Start-Process "mstsc.exe" -ArgumentList $args
 }
 
 # --- ОКНО ДИСПЕТЧЕРА ПРОЦЕССОВ СЕССИИ (F8) ---
 $ShowUserProcesses = {
+    if (-not (Assert-FullAdmin)) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $row        = $grid.SelectedRows[0]
     $user       = $row.Cells["Логин"].Value
@@ -2079,6 +2165,7 @@ $brokerWorkerScript = {
 
 $StartLoadSessions = {
     if ($script:isLoading) { return }
+    $script:candidateBrokers = @($script:candidateBrokers | Where-Object { Test-AllowedBroker $_ })
 
     if ($script:candidateBrokers.Count -eq 0) {
         $lblStatus.Text = "Не задан список брокеров RDS. Нажмите '⚙ Настройки (F12)', чтобы добавить фермы."
@@ -2095,7 +2182,11 @@ $StartLoadSessions = {
     $progressBar.Width = [int]($form.Width * 0.15)
     $lblStatus.Text = "Параллельный опрос брокеров (0 из $($script:candidateBrokers.Count))..."
 
-    if (-not [string]::IsNullOrWhiteSpace($script:fslogixHost)) {
+    if (-not $script:isFullAdmin) {
+        $cardFslogix.ValueText = "Restricted"
+        $cardFslogix.SubText = "Full administrators only"
+        $cardFslogix.Invalidate()
+    } elseif (-not [string]::IsNullOrWhiteSpace($script:fslogixHost)) {
         try {
             $tcpF = New-Object System.Net.Sockets.TcpClient
             $arF  = $tcpF.BeginConnect($script:fslogixHost, 22, $null, $null)
@@ -2166,7 +2257,7 @@ $script:timer.Add_Tick({
         $job = $script:jobs[$i]
         try {
             $res = $job.PS.EndInvoke($job.Handle) | Select-Object -First 1
-            if ($res) {
+            if ($res -and (Test-AllowedBroker ([string]$res.Broker))) {
                 if ($res.IP -and ($i + 1) -lt $cbBrokers.Items.Count) {
                     $cbBrokers.Items[$i + 1] = "$($res.Short) ($($res.IP))"
                 }
@@ -2257,6 +2348,7 @@ $btnCollections.Add_Click($ShowCollectionGroupsManager)
 $miColGroups.Add_Click($ShowCollectionGroupsManager)
 
 $miNodeAllow.Add_Click({
+    if (-not (Assert-FullAdmin)) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $r      = $grid.SelectedRows[0]
     $hShort = $r.Cells["Сервер RDSH"].Value
@@ -2270,6 +2362,7 @@ $miNodeAllow.Add_Click({
 })
 
 $miNodeDrain.Add_Click({
+    if (-not (Assert-FullAdmin)) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $r      = $grid.SelectedRows[0]
     $hShort = $r.Cells["Сервер RDSH"].Value
@@ -2294,12 +2387,13 @@ $DoDisconnect = {
     if ([System.Windows.Forms.MessageBox]::Show("Отключить выбранные сессии ($count шт.)?`nПрограммы пользователей останутся запущенными.", "Отключение (F10)", "YesNo", "Question") -eq "Yes") {
         Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
+            if (-not (Test-SelectedSession $r)) { continue }
             $sessId     = [int]$r.Cells["ID"].Value
             $hostServer = $r.Cells["HostServerFQDN"].Value
             try {
                 Disconnect-RDUser -HostServer $hostServer -UnifiedSessionId $sessId -Force -ErrorAction Stop
             } catch {
-                tsdiscon $sessId /server:$hostServer
+                [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Disconnect failed", "OK", "Error")
             }
         }
         & $StartLoadSessions
@@ -2314,17 +2408,14 @@ $DoLogoff = {
     if ([System.Windows.Forms.MessageBox]::Show("Принудительно сбросить выбранные сессии ($count шт.)?`nНесохраненные данные будут потеряны!", "Сброс сессий (F11)", "YesNo", "Warning") -eq "Yes") {
         Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
+            if (-not (Test-SelectedSession $r)) { continue }
             $sessId     = [int]$r.Cells["ID"].Value
             $hostServer = $r.Cells["HostServerFQDN"].Value
             $broker     = $r.Cells["BrokerHost"].Value
             try {
                 Invoke-RDUserLogoff -HostServer $hostServer -UnifiedSessionId $sessId -Force -ErrorAction Stop
             } catch {
-                try {
-                    Invoke-RDUserLogoff -ConnectionBroker $broker -UnifiedSessionId $sessId -Force -ErrorAction Stop
-                } catch {
-                    logoff $sessId /server:$hostServer
-                }
+                [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Logoff failed", "OK", "Error")
             }
         }
         & $StartLoadSessions
@@ -2340,11 +2431,14 @@ $DoSendMessage = {
     if ($msg) {
         Ensure-RDModule
         foreach ($r in $grid.SelectedRows) {
+            if (-not (Test-SelectedSession $r)) { continue }
             $sessId = [int]$r.Cells["ID"].Value
-            $broker = $r.Cells["BrokerHost"].Value
+            $hostServer = $r.Cells["HostServerFQDN"].Value
             try {
-                Send-RDUserMessage -ConnectionBroker $broker -UnifiedSessionId $sessId -MessageTitle "Сообщение от Администратора" -MessageBody $msg
-            } catch {}
+                Send-RDUserMessage -HostServer $hostServer -UnifiedSessionId $sessId -MessageTitle "Сообщение от Администратора" -MessageBody $msg -ErrorAction Stop
+            } catch {
+                [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Message failed", "OK", "Error")
+            }
         }
     }
 }
@@ -2360,6 +2454,7 @@ $miCopyUser.Add_Click({
 })
 
 $miOpenC.Add_Click({
+    if (-not (Assert-FullAdmin)) { return }
     if ($grid.SelectedRows.Count -gt 0) {
         $hostServer = $grid.SelectedRows[0].Cells["HostServerFQDN"].Value
         Start-Process "explorer.exe" -ArgumentList "\\$hostServer\c$"
