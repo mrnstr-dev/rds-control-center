@@ -1,4 +1,10 @@
-﻿Add-Type -AssemblyName System.Windows.Forms
+﻿[CmdletBinding()]
+param([string]$RecoverySid = '')
+# Optional maintenance mode: only one explicitly authorized domain SID per process.
+# Default launch remains read-only for FSLogix. No automatic account/LSA changes.
+if ($RecoverySid -ne '' -and $RecoverySid -notmatch '^S-1-5-21-(?:[0-9]+-){3}[0-9]+$') { throw 'Invalid maintenance SID.' }
+
+Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
 
@@ -194,6 +200,24 @@ public static class RdsWts {
             return list.ToArray();
         } finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); WTSCloseServer(h); }
     }
+    // Audit-only enumeration: do not skip transitional session states as the UI list does.
+    public static Session[] ListForProfileAudit(string host) {
+        IntPtr h=Open(host), p=IntPtr.Zero;
+        try {
+            int n; if(!WTSEnumerateSessionsW(h,0,1,out p,out n)) throw Error();
+            if(n<0 || (n>0 && p==IntPtr.Zero)) throw new InvalidOperationException("Invalid WTS enumeration");
+            var list=new System.Collections.Generic.List<Session>();
+            int size=System.Runtime.InteropServices.Marshal.SizeOf(typeof(Entry));
+            for(int j=0;j<n;j++) {
+                Entry e=(Entry)System.Runtime.InteropServices.Marshal.PtrToStructure(IntPtr.Add(p,j*size),typeof(Entry));
+                if(e.Id<=0 || e.State==6) continue;
+                string user=Text(h,e.Id,5);
+                string domain=String.IsNullOrWhiteSpace(user) ? "" : Text(h,e.Id,7);
+                list.Add(new Session { Id=e.Id, State=e.State, User=user, Domain=domain, Idle=-1 });
+            }
+            return list.ToArray();
+        } finally { if(p!=IntPtr.Zero) WTSFreeMemory(p); WTSCloseServer(h); }
+    }
     private static void Check(IntPtr h,int id,string user,string domain,DateTime logon) {
         Session x=Read(h,id);
         if(x==null || !String.Equals(x.User,user,StringComparison.OrdinalIgnoreCase) || !String.Equals(x.Domain,domain,StringComparison.OrdinalIgnoreCase) || x.Logon!=logon)
@@ -324,6 +348,60 @@ try { Initialize-Rbac } catch {
     return
 }
 
+function Assert-FSLogixConfigAcl([string]$path,[bool]$directory) {
+    $ErrorActionPreference='Stop'
+    $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ([bool]$item.PSIsContainer -ne $directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected configuration path type.' }
+    $acl=Get-Acl -LiteralPath $path -ErrorAction Stop
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @('S-1-5-32-544','S-1-5-18') -or ($directory -and -not $acl.AreAccessRulesProtected)) { throw 'Configuration owner or directory protection is not trusted.' }
+    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    $seen=@{}
+    foreach($r in $rules) {
+        $sid=$r.IdentityReference.Value
+        if ($r.AccessControlType -ne 'Allow' -or $sid -notin @('S-1-5-32-544','S-1-5-18','S-1-5-11')) { throw 'Unexpected configuration ACE.' }
+        if ($seen.ContainsKey($sid)) { throw 'Duplicate configuration ACE.' }; $seen[$sid]=$true
+        $want=if ($sid -eq 'S-1-5-11') { [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize } else { [Security.AccessControl.FileSystemRights]::FullControl }
+        if ($r.FileSystemRights -ne $want -or $r.PropagationFlags -ne 'None') { throw 'Unexpected configuration access mask.' }
+        if ($directory -and ($r.IsInherited -or $r.InheritanceFlags -ne 'ContainerInherit, ObjectInherit')) { throw 'Unexpected directory inheritance.' }
+        if (-not $directory -and $r.InheritanceFlags -ne 'None') { throw 'Unexpected file inheritance.' }
+    }
+    if ($seen.Count -ne 3) { throw 'Configuration ACL incomplete.' }
+}
+function Initialize-FSLogixSite {
+    $ErrorActionPreference='Stop'
+    $root=Join-Path $env:ProgramData 'RDSControlCenter'
+    $path=Join-Path $root 'fslogix-site.json'
+    Assert-FSLogixConfigAcl $root $true
+    Assert-FSLogixConfigAcl $path $false
+    $c=Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    $fqdn='^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$'
+    if ($c.SchemaVersion -ne 1 -or $c.DomainDns -notmatch $fqdn -or $c.DomainNetbios -notmatch '^[A-Za-z0-9-]{1,15}$' -or $c.DomainSid -notmatch '^S-1-5-21-(?:[0-9]+-){2}[0-9]+$') { throw 'Invalid site domain settings.' }
+    if ($c.ProfileShare -notmatch '^[A-Za-z0-9_-]+$' -or $c.SambaRoot -notmatch '^(/[A-Za-z0-9_-]+)+$' -or $c.ProfileUnc -notmatch '^\\\\[a-zA-Z0-9.-]+\\[A-Za-z0-9_-]+$') { throw 'Invalid profile path settings.' }
+    $uncParts=$c.ProfileUnc.TrimStart('\').Split('\')
+    if ($uncParts.Count -ne 2 -or $uncParts[1] -ine $c.ProfileShare -or @($c.SshHosts) -notcontains $uncParts[0]) { throw 'Profile UNC and approved server settings disagree.' }
+    if (@($c.SshHosts).Count -lt 1 -or @($c.SshHosts | Where-Object { $_ -notmatch '^[a-z0-9][a-z0-9.-]{0,252}$' }).Count -ne 0 -or @($c.SshHosts) -notcontains $c.RecoveryHost -or @($c.SshHosts) -notcontains $c.DefaultHost) { throw 'Invalid storage server scope.' }
+    if (@($c.Controllers).Count -lt 1 -or @($c.Controllers | Where-Object { $_ -notmatch $fqdn }).Count -ne 0 -or @($c.Controllers | Sort-Object -Unique).Count -ne @($c.Controllers).Count) { throw 'Invalid DC scope.' }
+    if ($c.RecoveryOperator -notmatch ('^'+[regex]::Escape([string]$c.DomainNetbios)+'\\[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') -or $c.RecoveryOperatorSid -notmatch ('^'+[regex]::Escape([string]$c.DomainSid)+'-[0-9]+$')) { throw 'Invalid recovery operator.' }
+    $configured=@($script:allowedBrokers | ForEach-Object {$script:hostsByBroker[$_]} | Sort-Object -Unique)
+    $map=@{}; $hosts=@{}
+    foreach($n in @($c.Rdsh)) {
+        $h=([string]$n.Host).ToLowerInvariant(); $ip=[string]$n.IP; $parsed=$null
+        if ($h -notmatch $fqdn -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not [Net.IPAddress]::TryParse($ip,[ref]$parsed) -or $parsed.ToString() -cne $ip -or $map.ContainsKey($ip) -or $hosts.ContainsKey($h)) { throw 'Invalid or duplicate RDSH site entry.' }
+        $map[$ip]=$h; $hosts[$h]=$true
+    }
+    if ($hosts.Count -eq 0 -or $hosts.Count -ne $configured.Count -or @(Compare-Object -ReferenceObject $configured -DifferenceObject @($hosts.Keys)).Count -ne 0) { throw 'FSLogix site scope differs from RBAC topology.' }
+    if ($RecoverySid -and $RecoverySid -notmatch ('^'+[regex]::Escape([string]$c.DomainSid)+'-[0-9]+$')) { throw 'Maintenance SID outside configured domain.' }
+    $script:fsSite=$c; $script:fsKnownIps=$map; $script:fsExpectedHosts=@($hosts.Keys | Sort-Object)
+}
+$script:fsSite=$null
+$script:fsSiteError='Not configured.'
+if ($script:isFullAdmin) {
+    try { Initialize-FSLogixSite; $script:fsSiteError='' } catch { $script:fsSiteError=$_.Exception.Message }
+}
+if ($RecoverySid -and $null -eq $script:fsSite) {
+    [void][System.Windows.Forms.MessageBox]::Show(('FSLogix site: '+$script:fsSiteError),'Maintenance denied','OK','Error'); return
+}
+
 # --- ХРАНИЛИЩЕ НАСТРОЕК ---
 $script:configDir    = Join-Path $env:APPDATA "RDSControlCenter"
 $script:settingsFile = Join-Path $script:configDir "settings.json"
@@ -353,7 +431,7 @@ function Load-AppSettings {
 function Save-AppSettings([string[]]$brokersList, [string]$fslHost) {
     if (-not $script:isFullAdmin) { throw 'Access denied' }
     $script:candidateBrokers = @($brokersList | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-AllowedBroker $_) } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
-    $script:fslogixHost      = if ($fslHost) { $fslHost.Trim() } else { "" }
+    $script:fslogixHost = if ($null -ne $script:fsSite -and @($script:fsSite.SshHosts) -contains $fslHost.Trim()) { $fslHost.Trim() } elseif ($null -ne $script:fsSite) { [string]$script:fsSite.DefaultHost } else { "" }
     $obj = [PSCustomObject]@{
         Brokers     = $script:candidateBrokers
         FSLogixHost = $script:fslogixHost
@@ -363,7 +441,7 @@ function Save-AppSettings([string[]]$brokersList, [string]$fslHost) {
 
 Load-AppSettings
 $script:candidateBrokers = @($script:allowedBrokers)
-if (-not $script:isFullAdmin) { $script:fslogixHost = '' }
+if (-not $script:isFullAdmin -or $null -eq $script:fsSite) { $script:fslogixHost = '' } elseif (@($script:fsSite.SshHosts) -notcontains $script:fslogixHost) { $script:fslogixHost=[string]$script:fsSite.DefaultHost }
 
 function Get-DefaultDomainPrefix {
     if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN) -and $env:USERDOMAIN -ne $env:COMPUTERNAME) {
@@ -405,7 +483,7 @@ function Get-AdUserInfo([string]$login) {
 
 # --- ГЛАВНОЕ ОКНО (С ВЕРСИЕЙ 4.2 В ЗАГОЛОВКЕ) ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "RDS & FSLogix Control Center v5.0-dev | $script:roleName | $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+$form.Text = "RDS & FSLogix Control Center v5.0-RC2 | $script:roleName | $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 $form.Size = New-Object System.Drawing.Size(1620, 860)
 $form.MinimumSize = New-Object System.Drawing.Size(1360, 650)
 $form.StartPosition = "CenterScreen"
@@ -629,14 +707,17 @@ $chkAutoRefresh.Location = New-Object System.Drawing.Point(955, 58)
 $chkAutoRefresh.AutoSize = $true
 
 $lblHint = New-Object System.Windows.Forms.Label
-$lblHint.Text = "★ F2..F12 — горячие клавиши действий   |   Двойной клик — теневой вход"
+$lblHint.Text = ""
+$btnTelemetry = New-ModernButton "CPU / RAM (Ctrl+M)" 1145 54 175 30 ([System.Drawing.Color]::FromArgb(30,64,175)) ([System.Drawing.Color]::FromArgb(59,130,246))
+$btnTelemetry.Enabled = $script:isFullAdmin
+$toolTip.SetToolTip($btnTelemetry,"Мониторинг узлов и топ сессий по ОЗУ — только чтение")
 $lblHint.ForeColor = $clrTextMuted
 $lblHint.Location = New-Object System.Drawing.Point(1145, 60)
 $lblHint.AutoSize = $true
 
 $toolPanel.Controls.AddRange(@(
     $btnBarGrid,
-    $lblBroker, $cbBrokers, $lblState, $cbState, $lblSearch, $searchBoxBorder, $chkAutoRefresh, $lblHint
+    $lblBroker, $cbBrokers, $lblState, $cbState, $lblSearch, $searchBoxBorder, $chkAutoRefresh, $btnTelemetry
 ))
 
 # --- НИЖНИЙ СТАТУС-БАР ---
@@ -704,6 +785,8 @@ $miShadowCtrl = $ctxMenu.Items.Add("▣  Теневой доступ: Управ
 $miShadowView = $ctxMenu.Items.Add("◉  Теневой доступ: Наблюдение (F3)")
 [void]$ctxMenu.Items.Add("-")
 $miNodesMgr   = $ctxMenu.Items.Add("◈  Управление узлами сеансов RDSH (F4)...")
+$miTelemetry = $ctxMenu.Items.Add("CPU / RAM (Ctrl+M)...")
+$miTelemetry.Enabled = $script:isFullAdmin
 $miColGroups  = $ctxMenu.Items.Add("★  Группы доступа к коллекциям (F6)...")
 $miNodeAllow  = $ctxMenu.Items.Add("✔  Разрешить вход на этот сервер RDSH (Yes)")
 $miNodeDrain  = $ctxMenu.Items.Add("⏸  Запретить новые входы на этот сервер RDSH (Drain)")
@@ -1335,6 +1418,155 @@ function Set-RdsNodeDrainState([string]$brokerFqdn, [string]$rdshFqdn, [string]$
     return $applied
 }
 
+# --- READ-ONLY RDSH TELEMETRY (Ctrl+M; FullAdmin only) ---
+$telemetryWorker = {
+    param([string]$target,[string]$broker)
+    $ErrorActionPreference = 'Stop'
+    $result = [pscustomobject]@{ Target=$target; Broker=$broker; Cpu=$null; RamTotal=$null; RamFree=$null; RamUsedPct=$null; DiskFree=$null; DiskTotal=$null; SessionCount=$null; Measured=$null; Sessions=@(); Errors=@(); WtsStable=$false; ProcessOK=$false }
+    $before = $null; $after = $null
+    try { $before = @([RdsWts]::List($target)) } catch { $result.Errors += ('WTS before: ' + $_.Exception.Message) }
+    try {
+        $option = New-PSSessionOption -OpenTimeout 10000 -OperationTimeout 20000 -CancelTimeout 5000
+        $sample = @(Invoke-Command -ComputerName $target -SessionOption $option -ErrorAction Stop -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            $x = [pscustomobject]@{ Computer=$env:COMPUTERNAME; Cpu=$null; RamTotal=$null; RamFree=$null; RamUsedPct=$null; DiskFree=$null; DiskTotal=$null; Measured=[datetime]::UtcNow; Groups=@(); ProcessOK=$false; Errors=@() }
+            try {
+                $c = @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -OperationTimeoutSec 10 -ErrorAction Stop)
+                if ($c.Count -ne 1 -or $null -eq $c[0].PercentProcessorTime -or $c[0].PercentProcessorTime -gt 100) { throw 'Invalid CPU counter' }
+                $x.Cpu = [double]$c[0].PercentProcessorTime
+            } catch { $x.Errors += ('CPU: ' + $_.Exception.Message) }
+            try {
+                $o = Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 10 -ErrorAction Stop
+                if ($null -eq $o.FreePhysicalMemory -or $o.TotalVisibleMemorySize -le 0 -or $o.FreePhysicalMemory -gt $o.TotalVisibleMemorySize) { throw 'Invalid RAM counters' }
+                $x.RamTotal = [math]::Round($o.TotalVisibleMemorySize / 1MB,2)
+                $x.RamFree = [math]::Round($o.FreePhysicalMemory / 1MB,2)
+                $x.RamUsedPct = [math]::Round(100.0 * (1.0 - [double]$o.FreePhysicalMemory / [double]$o.TotalVisibleMemorySize),1)
+            } catch { $x.Errors += ('RAM: ' + $_.Exception.Message) }
+            try {
+                $d = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -OperationTimeoutSec 10 -ErrorAction Stop
+                if ($null -eq $d.FreeSpace -or $d.Size -le 0 -or $d.FreeSpace -gt $d.Size) { throw 'Invalid disk counters' }
+                $x.DiskFree = [math]::Round($d.FreeSpace / 1GB,2)
+                $x.DiskTotal = [math]::Round($d.Size / 1GB,2)
+            } catch { $x.Errors += ('Disk C: ' + $_.Exception.Message) }
+            try {
+                $processes = @(Get-CimInstance -ClassName Win32_Process -Property Name,ProcessId,SessionId,WorkingSetSize -OperationTimeoutSec 15 -ErrorAction Stop | Where-Object { $_.SessionId -gt 0 })
+                $x.Groups = @(foreach ($g in ($processes | Group-Object SessionId)) {
+                    $valid = @($g.Group | Where-Object { $null -ne $_.WorkingSetSize })
+                    if ($valid.Count -ne $g.Count) { throw ('Missing WorkingSetSize for session ' + $g.Name) }
+                    $top = $valid | Sort-Object WorkingSetSize -Descending | Select-Object -First 1
+                    [pscustomobject]@{ Id=[int]$g.Name; Count=$g.Count; Mb=[math]::Round(($valid | Measure-Object WorkingSetSize -Sum).Sum / 1MB,1); Top=[string]$top.Name; TopMb=[math]::Round($top.WorkingSetSize / 1MB,1) }
+                })
+                $x.ProcessOK = $true
+            } catch { $x.Errors += ('Processes: ' + $_.Exception.Message); $x.Groups=@() }
+            $x.Measured = [datetime]::UtcNow
+            $x
+        })
+        if ($sample.Count -ne 1 -or $sample[0].Computer -ine $target.Split('.')[0]) { throw 'Unexpected telemetry source' }
+        $s = $sample[0]
+        foreach ($name in @('Cpu','RamTotal','RamFree','RamUsedPct','DiskFree','DiskTotal','Measured','ProcessOK')) { $result.$name = $s.$name }
+        $result.Errors += @($s.Errors | Where-Object { $_ })
+    } catch { $result.Errors += ('WinRM: ' + $_.Exception.Message); $s=$null }
+    try { $after = @([RdsWts]::List($target)); $result.SessionCount=$after.Count } catch { $result.Errors += ('WTS after: ' + $_.Exception.Message) }
+    if ($null -ne $before -and $null -ne $after) {
+        $result.WtsStable = $true
+        $old = @{}; foreach ($q in $before) { $old[[int]$q.Id]=$q }
+        $groups = @{}; if ($s -and $s.ProcessOK) { foreach ($g in $s.Groups) { $groups[[int]$g.Id]=$g } }
+        foreach ($q in $after) {
+            $prev = $old[[int]$q.Id]
+            if (-not $prev -or $prev.User -ine $q.User -or $prev.Domain -ine $q.Domain -or $prev.Logon -ne $q.Logon) { $result.WtsStable=$false; continue }
+            $g = $groups[[int]$q.Id]
+            $state = switch ([int]$q.State) { 0 {'Active'} 1 {'Connected'} 4 {'Disconnected'} default {'Other'} }
+            $result.Sessions += [pscustomobject]@{ User=($q.Domain+'\'+$q.User); Id=$q.Id; State=$state; Logon=$q.Logon; Mb=if($g){$g.Mb}else{$null}; Count=if($g){$g.Count}else{$null}; Top=if($g){$g.Top}else{''}; TopMb=if($g){$g.TopMb}else{$null} }
+        }
+        if ($before.Count -ne $after.Count) { $result.WtsStable=$false }
+        if (-not $result.WtsStable) { $result.Errors += 'WTS sessions changed; unstable rows excluded' }
+    } else { $result.Errors += 'Session attribution unavailable' }
+    $result
+}
+
+function New-RdsTelemetryGrid {
+    $g = New-Object System.Windows.Forms.DataGridView
+    $g.Dock='Fill'; $g.ReadOnly=$true; $g.AllowUserToAddRows=$false; $g.AllowUserToDeleteRows=$false; $g.RowHeadersVisible=$false
+    $g.AutoSizeColumnsMode='Fill'; $g.SelectionMode='FullRowSelect'; $g.MultiSelect=$false
+    $g.BackgroundColor=$clrBgMain; $g.BorderStyle='None'; $g.GridColor=$clrBgCard; $g.EnableHeadersVisualStyles=$false
+    $g.ColumnHeadersDefaultCellStyle.BackColor=$clrBgCard; $g.ColumnHeadersDefaultCellStyle.ForeColor=$clrAccentBlue
+    $g.DefaultCellStyle.BackColor=$clrBgSurface; $g.DefaultCellStyle.ForeColor=$clrTextPrimary; $g.DefaultCellStyle.NullValue='Н/Д'
+    $g.DefaultCellStyle.SelectionBackColor=[System.Drawing.Color]::FromArgb(30,58,138)
+    $g.AlternatingRowsDefaultCellStyle.BackColor=[System.Drawing.Color]::FromArgb(19,28,49)
+    $g.RowTemplate.Height=30; $g.ColumnHeadersHeight=40
+    return ,$g
+}
+
+$ShowRdsTelemetry = {
+    if (-not (Assert-FullAdmin)) { return }
+    $targets = @(foreach ($b in $script:allowedBrokers) { if (Test-AllowedBroker $b) { foreach ($target in @($script:hostsByBroker[$b])) { [pscustomobject]@{Target=$target;Broker=$b} } } })
+    if ($targets.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Нет разрешённых узлов в RBAC.'); return }
+    $mForm = New-Object System.Windows.Forms.Form
+    $mForm.Text='Мониторинг RDSH — CPU / RAM (только чтение)'; $mForm.Size=New-Object System.Drawing.Size(1280,680); $mForm.MinimumSize=New-Object System.Drawing.Size(1000,460)
+    $mForm.StartPosition='CenterParent'; $mForm.BackColor=$clrBgMain; $mForm.ForeColor=$clrTextPrimary; $mForm.Font=New-Object System.Drawing.Font('Segoe UI',9)
+    $mForm.Add_HandleCreated({ [DarkUI]::UseImmersiveDarkMode($mForm.Handle) })
+    $topPanel=New-Object System.Windows.Forms.Panel; $topPanel.Dock='Top'; $topPanel.Height=64; $topPanel.BackColor=$clrBgSurface
+    $refreshMon=New-ModernButton 'Обновить CPU/RAM' 12 12 175 36 ([System.Drawing.Color]::FromArgb(37,99,235)) ([System.Drawing.Color]::FromArgb(59,130,246))
+    $monInfo=New-Object System.Windows.Forms.Label; $monInfo.Location=New-Object System.Drawing.Point(200,9); $monInfo.Size=New-Object System.Drawing.Size(770,48); $monInfo.ForeColor=$clrTextMuted
+    $monInfo.Text='Все разрешённые узлы. Сумма Working Set по процессам может повторно учитывать общие страницы памяти.'
+    $topPanel.Controls.AddRange(@($refreshMon,$monInfo))
+    $statusMon=New-Object System.Windows.Forms.Label; $statusMon.Dock='Bottom'; $statusMon.Height=32; $statusMon.ForeColor=$clrAccentBlue; $statusMon.Padding=New-Object System.Windows.Forms.Padding(10,6,0,0)
+    $tabs=New-Object System.Windows.Forms.TabControl; $tabs.Dock='Fill'
+    $hostPage=New-Object System.Windows.Forms.TabPage; $hostPage.Text='Узлы RDSH'; $hostPage.BackColor=$clrBgMain
+    $ramPage=New-Object System.Windows.Forms.TabPage; $ramPage.Text='Топ сессий по ОЗУ'; $ramPage.BackColor=$clrBgMain
+    $hostGrid=New-RdsTelemetryGrid; $ramGrid=New-RdsTelemetryGrid
+    $hostPage.Controls.Add($hostGrid); $ramPage.Controls.Add($ramGrid); $tabs.TabPages.AddRange(@($hostPage,$ramPage))
+    $mForm.Controls.AddRange(@($tabs,$topPanel,$statusMon))
+    $hostTable=New-Object System.Data.DataTable; $ramTable=New-Object System.Data.DataTable
+    foreach ($c in @('Ферма','Узел')) { [void]$hostTable.Columns.Add($c,[string]) }
+    foreach ($c in @('CPU %','RAM всего (ГиБ)','RAM свободно (ГиБ)','RAM занято %','C: свободно (ГиБ)','C: всего (ГиБ)')) { [void]$hostTable.Columns.Add($c,[double]) }
+    [void]$hostTable.Columns.Add('Сессии',[int]); [void]$hostTable.Columns.Add('Замер',[datetime]); [void]$hostTable.Columns.Add('Опрос',[string]); [void]$hostTable.Columns.Add('Ошибка',[string])
+    foreach ($c in @('Ферма','Узел','Логин','Статус')) { [void]$ramTable.Columns.Add($c,[string]) }
+    [void]$ramTable.Columns.Add('ID',[int]); [void]$ramTable.Columns.Add('Working Set (МиБ)',[double]); [void]$ramTable.Columns.Add('Процессов',[int]); [void]$ramTable.Columns.Add('Топ процесс',[string]); [void]$ramTable.Columns.Add('Топ (МиБ)',[double])
+    [void]$ramTable.Columns.Add('Вход',[datetime]); [void]$ramTable.Columns.Add('Замер',[datetime])
+    $hostGrid.BindingContext=$mForm.BindingContext; $ramGrid.BindingContext=$mForm.BindingContext
+    $hostGrid.DataSource=$hostTable.DefaultView; $ramGrid.DataSource=$ramTable.DefaultView
+    foreach ($c in @('CPU %','RAM всего (ГиБ)','RAM свободно (ГиБ)','RAM занято %','C: свободно (ГиБ)','C: всего (ГиБ)')) { $hostGrid.Columns[$c].DefaultCellStyle.Format='N1' }
+    foreach ($c in @('Working Set (МиБ)','Топ (МиБ)')) { $ramGrid.Columns[$c].DefaultCellStyle.Format='N1' }
+    $hostGrid.Columns['Ошибка'].FillWeight=170; $hostGrid.Columns['Ошибка'].Visible=$true
+    $hostGrid.Columns['Замер'].DefaultCellStyle.Format='HH:mm:ss'; $ramGrid.Columns['Замер'].DefaultCellStyle.Format='HH:mm:ss'; $ramGrid.Columns['Вход'].DefaultCellStyle.Format='dd.MM HH:mm'
+    $hostTable.DefaultView.Sort='Ферма ASC, Узел ASC'; $ramTable.DefaultView.Sort='[Working Set (МиБ)] DESC'
+    $monState=[pscustomobject]@{Busy=$false; Pool=$null; Jobs=@(); Done=0; Errors=0; Started=[datetime]::Now}
+    $monTimer=New-Object System.Windows.Forms.Timer; $monTimer.Interval=200
+    $monTimer.Add_Tick({
+        foreach ($job in @($monState.Jobs | Where-Object { -not $_.Done -and $_.Handle.IsCompleted })) {
+            $job.Done=$true; $monState.Done++
+            $r=$null
+            try { $output=@($job.PS.EndInvoke($job.Handle)); if ($output.Count -ne 1 -or $output[0].Target -ine $job.Target) { throw 'Invalid worker response' }; $r=$output[0] } catch { $r=[pscustomobject]@{Target=$job.Target;Broker=$job.Broker;Errors=@($_.Exception.Message);Sessions=@();Measured=$null} } finally { $job.PS.Dispose() }
+            $row=$hostTable.NewRow(); $row['Ферма']=$job.Broker.Split('.')[0]; $row['Узел']=$job.Target.Split('.')[0]
+            $err=@($r.Errors | Where-Object { $_ }); if ($err.Count -gt 0) { $monState.Errors++ }
+            $row['Опрос']=if(-not $r.Measured){'Ошибка'}elseif($err.Count){'Частично'}else{'OK'}; $row['Ошибка']=$err -join '; '
+            $map=@{'CPU %'='Cpu';'RAM всего (ГиБ)'='RamTotal';'RAM свободно (ГиБ)'='RamFree';'RAM занято %'='RamUsedPct';'C: свободно (ГиБ)'='DiskFree';'C: всего (ГиБ)'='DiskTotal';'Сессии'='SessionCount'}
+            foreach($key in $map.Keys){ $value=$r.($map[$key]); if($null -ne $value){$row[$key]=$value} }
+            if($r.Measured){$row['Замер']=([datetime]$r.Measured).ToLocalTime()}; [void]$hostTable.Rows.Add($row)
+            foreach($u in @($r.Sessions)){
+                $rr=$ramTable.NewRow(); $rr['Ферма']=$row['Ферма']; $rr['Узел']=$row['Узел']; $rr['Логин']=$u.User; $rr['ID']=$u.Id; $rr['Статус']=$u.State; $rr['Вход']=$u.Logon; $rr['Топ процесс']=$u.Top
+                if($null -ne $u.Mb){$rr['Working Set (МиБ)']=$u.Mb}; if($null -ne $u.Count){$rr['Процессов']=$u.Count}; if($null -ne $u.TopMb){$rr['Топ (МиБ)']=$u.TopMb}; if($r.Measured){$rr['Замер']=([datetime]$r.Measured).ToLocalTime()}; [void]$ramTable.Rows.Add($rr)
+            }
+        }
+        $statusMon.Text="Опрос: $($monState.Done)/$($targets.Count) | Узлов с ошибками: $($monState.Errors) | Сессий в отчёте: $($ramTable.Rows.Count)"
+        if ($monState.Done -ge $targets.Count) { $monTimer.Stop(); $monState.Pool.Close(); $monState.Pool.Dispose(); $monState.Pool=$null; $monState.Jobs=@(); $monState.Busy=$false; $refreshMon.Enabled=$true; $statusMon.Text += " | Завершено: $(Get-Date -Format HH:mm:ss)" }
+    })
+    $loadMon={
+        if ($monState.Busy -or -not (Assert-FullAdmin)) { return }
+        $monState.Busy=$true; $refreshMon.Enabled=$false; $monState.Done=0; $monState.Errors=0; $monState.Jobs=@(); $hostTable.Clear(); $ramTable.Clear()
+        try { $monState.Pool=[runspacefactory]::CreateRunspacePool(1,[math]::Min(6,$targets.Count)); $monState.Pool.Open() } catch { if($monState.Pool){$monState.Pool.Dispose(); $monState.Pool=$null}; $monState.Busy=$false; $refreshMon.Enabled=$true; $statusMon.Text='Ошибка запуска опроса: '+$_.Exception.Message; return }
+        foreach ($t in $targets) {
+            $ps=$null
+            try { $ps=[powershell]::Create(); $ps.RunspacePool=$monState.Pool; [void]$ps.AddScript($telemetryWorker.ToString()).AddArgument($t.Target).AddArgument($t.Broker); $monState.Jobs += [pscustomobject]@{PS=$ps;Handle=$ps.BeginInvoke();Target=$t.Target;Broker=$t.Broker;Done=$false} } catch { if($ps){$ps.Dispose()}; $monState.Done++; $monState.Errors++; $row=$hostTable.NewRow(); $row['Ферма']=$t.Broker.Split('.')[0]; $row['Узел']=$t.Target.Split('.')[0]; $row['Опрос']='Ошибка'; $row['Ошибка']=$_.Exception.Message; [void]$hostTable.Rows.Add($row) }
+        }
+        $statusMon.Text="Опрос $($targets.Count) узлов..."; $monTimer.Start()
+    }
+    $refreshMon.Add_Click($loadMon); $mForm.Add_Shown($loadMon)
+    $mForm.Add_FormClosing({param($sender,$e) if($monState.Busy){$e.Cancel=$true; $statusMon.Text='Опрос ещё выполняется; дождитесь завершения запросов.'}})
+    try { [void]$mForm.ShowDialog($form) } finally { $monTimer.Stop(); $monTimer.Dispose(); $mForm.Dispose(); $hostTable.Dispose(); $ramTable.Dispose() }
+}
+
 # --- МОДУЛЬ УПРАВЛЕНИЯ УЗЛАМИ СЕАНСОВ RDSH (F4) ---
 $ShowNodesManager = {
     if (-not (Assert-FullAdmin)) { return }
@@ -1740,10 +1972,194 @@ $grid.Add_CellPainting({
     }
 })
 
-# --- ОКНО ВВОДА И СОХРАНЕНИЯ УЧЕТНЫХ ДАННЫХ SSH ---
-function Request-FSLogixCredentials {
+# --- FSLOGIX: VHDX diagnostics ---
+function Get-FSLogixLocalPath([string]$targetHost, [string]$kind) {
+    $targetHost = $targetHost.Trim().ToLowerInvariant()
+    if ($targetHost -notmatch '^[a-z0-9][a-z0-9.-]{0,252}$') { throw 'Некорректный адрес сервера FSLogix.' }
+    if ($kind -notin @('cred','trust')) { throw 'Invalid FSLogix local file type.' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($targetHost))).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    $extension = if ($kind -eq 'cred') { 'xml' } else { 'txt' }
+    return (Join-Path $script:configDir ("fslogix_{0}_{1}.{2}" -f $kind,$hash,$extension))
+}
+
+function ConvertFrom-SambaLockJson([string]$jsonText) {
+    if ([string]::IsNullOrWhiteSpace($jsonText)) { throw 'Samba вернула пустой ответ, состояние контейнеров неизвестно.' }
+    $doc = ConvertFrom-Json -InputObject $jsonText -ErrorAction Stop
+    if ($doc -isnot [pscustomobject] -or $null -eq $doc.PSObject.Properties['open_files'] -or $doc.open_files -isnot [pscustomobject]) {
+        throw 'Некорректный JSON Samba: отсутствует объект open_files.'
+    }
+    $records = [System.Collections.Generic.List[object]]::new()
+    $pidCounts = @{}
+    $totalHandles = 0
+    $totalInvalidTimes = 0
+    foreach ($file in $doc.open_files.PSObject.Properties) {
+        $path = [string]$file.Name
+        if ($path -notmatch '\.vhdx?$') { continue }
+        if ($file.Value -isnot [pscustomobject] -or $file.Value.opens -isnot [pscustomobject]) {
+            throw 'Некорректный JSON Samba: отсутствует объект opens для VHD/VHDX.'
+        }
+        $opens = @($file.Value.opens.PSObject.Properties)
+        if ($opens.Count -eq 0) { throw 'Некорректный JSON Samba: VHD/VHDX без открытых дескрипторов.' }
+        $pids = @()
+        $uids = @()
+        $modes = @()
+        $times = @()
+        $invalidTimes = @()
+        foreach ($entry in $opens) {
+            $o = $entry.Value
+            $smbPid = [string]$o.server_id.pid
+            $shareId = [string]$o.share_file_id
+            $uniqueId = [string]$o.server_id.unique_id
+            $uid = [string]$o.uid
+            if ($smbPid -notmatch '^[1-9][0-9]*$' -or $shareId -notmatch '^[0-9]+$' -or $uniqueId -notmatch '^[0-9]+$' -or $uid -notmatch '^[0-9]+$') {
+                throw 'Некорректная идентификация открытого дескриптора Samba.'
+            }
+            if ($o.access_mask.WRITE_DATA -isnot [bool] -or $o.access_mask.APPEND_DATA -isnot [bool]) {
+                throw 'Некорректная маска доступа Samba.'
+            }
+            $opened = [DateTimeOffset]::MinValue
+            $rawTime = [string]$o.opened_at
+            if ($rawTime -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$' -and [DateTimeOffset]::TryParse($rawTime,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$opened)) {
+                $times += $opened
+            } else {
+                # Display unknown instead of inventing a time or losing the entire list.
+                # Keep the original value visible in the read-only diagnostic.
+                $shownTime = $rawTime -replace '[\x00-\x1F\x7F]', '?'
+                if ($shownTime.Length -gt 160) { $shownTime = $shownTime.Substring(0,160) + '...' }
+                if ([string]::IsNullOrWhiteSpace($shownTime)) { $shownTime = '<empty>' }
+                $invalidTimes += $shownTime
+                $totalInvalidTimes++
+            }
+            $pids += $smbPid
+            $uids += $uid
+            if ($o.access_mask.WRITE_DATA -or $o.access_mask.APPEND_DATA) { $modes += 'RDWR' }
+            else { $modes += 'RDONLY' }
+        }
+        $pids = @($pids | Sort-Object -Unique)
+        foreach ($smbPid in $pids) {
+            if (-not $pidCounts.ContainsKey($smbPid)) { $pidCounts[$smbPid] = 0 }
+            $pidCounts[$smbPid]++
+        }
+        $name = ($path -split '/')[-1]
+        $guessedUser = [IO.Path]::GetFileNameWithoutExtension($name)
+        if ($name -match '^Profile_(.+)\.vhdx?$') { $guessedUser = $Matches[1] }
+        elseif ($name -match '^ODFC_(.+)\.vhdx?$') { $guessedUser = $Matches[1] }
+        $timeValid = ($invalidTimes.Count -eq 0 -and $times.Count -eq $opens.Count)
+        $displayTime = 'Н/Д'
+        if ($timeValid) {
+            $firstOpened = ($times | Sort-Object | Select-Object -First 1)
+            $displayTime = $firstOpened.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz',[Globalization.CultureInfo]::InvariantCulture)
+        }
+        $totalHandles += $opens.Count
+        $records.Add([pscustomobject]@{
+            Path=$path
+            User=$guessedUser
+            Pids=$pids
+            Uids=@($uids | Sort-Object -Unique)
+            Mode=(@($modes | Sort-Object -Unique) -join ' + ')
+            OpenedAt=$displayTime
+            OpenedAtValid=$timeValid
+            InvalidOpenedAt=@($invalidTimes)
+            HandleCount=$opens.Count
+            MaxContainersPerPid=0
+        })
+    }
+    foreach ($record in $records) {
+        $record.MaxContainersPerPid = [int](($record.Pids | ForEach-Object { $pidCounts[$_] } | Measure-Object -Maximum).Maximum)
+    }
+    return [pscustomobject]@{
+        Rows=@($records.ToArray())
+        HandleCount=$totalHandles
+        InvalidTimeCount=$totalInvalidTimes
+        Timestamp=[string]$doc.timestamp
+    }
+}
+
+function Get-FSLogixSnapshot([string]$targetHost, [System.Management.Automation.PSCredential]$cred, [bool]$fullStatus = $false) {
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    if ($null -eq $cred) { throw 'Не заданы учетные данные SSH.' }
+    $targetHost = $targetHost.Trim().ToLowerInvariant()
+    if ($null -eq $script:fsSite -or @($script:fsSite.SshHosts) -notcontains $targetHost) { throw 'FSLogix server not approved by site configuration.' }
+    # Requires Posh-SSH 4.0.0 (SSH.NET 2025.1).
+    Import-Module Posh-SSH -RequiredVersion 4.0.0 -ErrorAction Stop
+    $trustPath = Get-FSLogixLocalPath $targetHost 'trust'
+    $isNewPin = -not (Test-Path -LiteralPath $trustPath)
+    if ($isNewPin) {
+        $pin = [Microsoft.VisualBasic.Interaction]::InputBox(
+            "Введите SHA256-отпечаток ключа ED25519 сервера $targetHost, проверенный через доверенную консоль сервера. Не принимайте неизвестный ключ автоматически.",
+            'Проверка SSH-ключа FSLogix','').Trim()
+    } else {
+        $pin = (Get-Content -LiteralPath $trustPath -Raw -ErrorAction Stop).Trim()
+    }
+    if ($pin -cnotmatch '^SHA256:[A-Za-z0-9+/]{43}$') {
+        throw 'Требуется проверенный SHA256-отпечаток ED25519 (в формате OpenSSH).'
+    }
+    # Isolated trusted-host store: do not inherit previously auto-accepted keys.
+    $trust = New-SSHMemoryTrustedHostStore -ErrorAction Stop
+    [void](New-SSHTrustedHost -HostName $targetHost -Fingerprint ($pin.Substring(7)) -HostKeyName 'ssh-ed25519' -TrustedHostStore $trust -ErrorAction Stop)
+    $sess = $null
+    $cmd = $null
+    $stdin = $null
+    $secretBytes = $null
+    $plain = $null
+    try {
+        $sess = New-SSHSession -ComputerName $targetHost -Credential $cred -TrustedHostStore $trust -ErrorOnUntrusted -Encoding ([Text.Encoding]::UTF8) -ConnectionTimeout 10 -ErrorAction Stop
+        if ($null -eq $sess -or -not $sess.Session.IsConnected) { throw 'SSH-соединение не установлено.' }
+        # The command is fixed; no filename, PID, password or user input is interpolated.
+        if ($cred.UserName -ceq 'root') {
+            $command = if ($fullStatus) { '/usr/bin/env TZ=UTC /usr/bin/smbstatus --json' } else { '/usr/bin/env TZ=UTC /usr/bin/smbstatus -L --json' }
+            $cmd = $sess.Session.CreateCommand($command)
+            $cmd.CommandTimeout = [TimeSpan]::FromSeconds(30)
+            [void]$cmd.Execute()
+        } else {
+            $plain = $cred.GetNetworkCredential().Password
+            if ($plain -match "[\r\n]") { throw 'Пароль sudo не должен содержать перевод строки.' }
+            $secretBytes = [Text.Encoding]::UTF8.GetBytes($plain + "`n")
+            $plain = $null
+            $command = if ($fullStatus) { "sudo -k -S -p '' -- /usr/bin/env TZ=UTC /usr/bin/smbstatus --json" } else { "sudo -k -S -p '' -- /usr/bin/env TZ=UTC /usr/bin/smbstatus -L --json" }
+            $cmd = $sess.Session.CreateCommand($command)
+            $cmd.CommandTimeout = [TimeSpan]::FromSeconds(30)
+            $task = $cmd.ExecuteAsync([Threading.CancellationToken]::None)
+            if (-not $task.IsCompleted) {
+                $stdin = $cmd.CreateInputStream()
+                try {
+                    $stdin.Write($secretBytes,0,$secretBytes.Length)
+                    $stdin.Flush()
+                } finally {
+                    $stdin.Dispose()
+                    $stdin = $null
+                }
+            }
+            $task.GetAwaiter().GetResult()
+        }
+        if ($null -eq $cmd.ExitStatus -or $cmd.ExitStatus -ne 0) {
+            throw ("smbstatus failed (exit {0}): {1}" -f $cmd.ExitStatus,$cmd.Error)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($cmd.Error)) {
+            throw ("smbstatus returned diagnostic output; snapshot rejected: {0}" -f $cmd.Error)
+        }
+        $snapshot = ConvertFrom-SambaLockJson $cmd.Result
+        if ($fullStatus) { $snapshot | Add-Member -NotePropertyName RawDocument -NotePropertyValue (ConvertFrom-Json -InputObject $cmd.Result -ErrorAction Stop) }
+        # Persist only a key that has been explicitly provided and used successfully.
+        if ($isNewPin) {
+            Set-Content -LiteralPath $trustPath -Value $pin -Encoding ASCII -ErrorAction Stop
+        }
+        return $snapshot
+    } finally {
+        if ($null -ne $secretBytes) { [Array]::Clear($secretBytes,0,$secretBytes.Length) }
+        $plain = $null
+        if ($null -ne $stdin) { try { $stdin.Dispose() } catch {} }
+        if ($null -ne $cmd) { try { $cmd.Dispose() } catch {} }
+        if ($null -ne $sess) { try { Remove-SSHSession -SSHSession $sess -ErrorAction Stop | Out-Null } catch { try { $sess.Session.Dispose() } catch {} } }
+    }
+}
+
+function Request-FSLogixCredentials([string]$targetHost) {
     $cForm = New-Object System.Windows.Forms.Form
-    $cForm.Text = "SSH Авторизация — Сервер профилей FSLogix"
+    $cForm.Text = "SSH Авторизация — $targetHost"
     $cForm.Size = New-Object System.Drawing.Size(430, 270)
     $cForm.StartPosition = "CenterParent"
     $cForm.FormBorderStyle = "FixedDialog"
@@ -1761,7 +2177,7 @@ function Request-FSLogixCredentials {
     $tUser = New-Object System.Windows.Forms.TextBox
     $tUser.BackColor = $clrBgCard; $tUser.ForeColor = $clrTextPrimary; $tUser.BorderStyle = "FixedSingle"
     $tUser.Location = New-Object System.Drawing.Point(20, 42); $tUser.Size = New-Object System.Drawing.Size(370, 25)
-    $tUser.Text = "root"
+    $tUser.Text = ""
 
     $l2 = New-Object System.Windows.Forms.Label
     $l2.Text = "Пароль SSH / sudo (шифруется Windows DPAPI):"
@@ -1777,7 +2193,7 @@ function Request-FSLogixCredentials {
     $chkSave.Text = "Сохранить зашифрованным в профиле Windows"
     $chkSave.ForeColor = $clrTextPrimary
     $chkSave.Location = New-Object System.Drawing.Point(20, 140); $chkSave.AutoSize = $true
-    $chkSave.Checked = $true
+    $chkSave.Checked = $false
 
     $bOk     = New-ModernButton "Сохранить и подключиться" 20  178 230 34 ([System.Drawing.Color]::FromArgb(5, 150, 105)) ([System.Drawing.Color]::FromArgb(16, 185, 129))
     $bCancel = New-ModernButton "Отмена"                   260 178 130 34 ([System.Drawing.Color]::FromArgb(51, 65, 85))  ([System.Drawing.Color]::FromArgb(71, 85, 105))
@@ -1790,9 +2206,18 @@ function Request-FSLogixCredentials {
         }
         $secPass = ConvertTo-SecureString $tPass.Text -AsPlainText -Force
         $credObj = New-Object System.Management.Automation.PSCredential($tUser.Text.Trim(), $secPass)
-        if ($chkSave.Checked) {
-            try { $credObj | Export-Clixml -Path $script:credFile -Force } catch {}
-        }
+        $bOk.Enabled = $false
+        try {
+            [void](Get-FSLogixSnapshot $targetHost $credObj)
+            if ($chkSave.Checked) {
+                $credPath = Get-FSLogixLocalPath $targetHost 'cred'
+                $credObj | Export-Clixml -LiteralPath $credPath -Force -ErrorAction Stop
+            }
+        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show("Проверка SSH / sudo / JSON не пройдена:`n$($_.Exception.Message)", "FSLogix", "OK", "Error")
+            return
+        } finally { $bOk.Enabled = $true }
+        $tPass.Clear()
         $script:credResult = $credObj
         $cForm.DialogResult = "OK"
         $cForm.Close()
@@ -1801,38 +2226,540 @@ function Request-FSLogixCredentials {
 
     $cForm.Controls.AddRange(@($l1, $tUser, $l2, $tPass, $chkSave, $bOk, $bCancel))
     [void]$cForm.ShowDialog($form)
-    return $script:credResult
+    $result = $script:credResult
+    $script:credResult = $null
+    $cForm.Dispose()
+    return $result
 }
 
-function Get-FSLogixCredential([bool]$forcePrompt = $false) {
-    if (-not $forcePrompt -and (Test-Path $script:credFile)) {
-        try { return (Import-Clixml -Path $script:credFile) } catch {}
+function Get-FSLogixCredential([string]$targetHost, [bool]$forcePrompt = $false) {
+    $credPath = Get-FSLogixLocalPath $targetHost 'cred'
+    if (-not $forcePrompt -and (Test-Path -LiteralPath $credPath)) {
+        try {
+            $saved = Import-Clixml -LiteralPath $credPath -ErrorAction Stop
+            if ($saved -is [System.Management.Automation.PSCredential]) { return $saved }
+        } catch {}
     }
-    return (Request-FSLogixCredentials)
+    # Legacy ssh_cred.xml is intentionally not imported automatically:
+    # it has no binding to a verified server.
+    return (Request-FSLogixCredentials $targetHost)
 }
 
-function Invoke-RemoteSsh([string]$targetHost, [string]$remoteBashCmd, [System.Management.Automation.PSCredential]$cred) {
-    Import-Module Posh-SSH -ErrorAction Stop
-    $sess = New-SSHSession -ComputerName $targetHost -Credential $cred -AcceptKey -ConnectionTimeout 10 -ErrorAction Stop
-    try {
-        $plainPass   = $cred.GetNetworkCredential().Password
-        $b64Cmd      = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteBashCmd))
-        $escapedPass = $plainPass.Replace("'", "'\\''")
-        $fullCmd = if ($cred.UserName -eq "root") {
-            "echo $b64Cmd | base64 -d | bash"
-        } else {
-            "echo '$escapedPass' | sudo -S -p '' bash -c 'echo $b64Cmd | base64 -d | bash'"
+# --- FSLogix RPC diagnostics; enumeration only ---
+function Get-FSLogixRpcFiles([string]$targetHost) {
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    if ($null -eq $script:fsSite -or @($script:fsSite.SshHosts) -notcontains $targetHost -or $targetHost -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') { throw 'RPC server not approved.' }
+    if (-not ('RdsFsRpcReader' -as [type])) {
+        $rpcSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+public static class RdsFsRpcReader {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    public struct FileInfo3 {
+        public uint FileId, Permissions, Locks;
+        [MarshalAs(UnmanagedType.LPWStr)] public string Path;
+        [MarshalAs(UnmanagedType.LPWStr)] public string UserName;
+    }
+    [DllImport("Netapi32.dll", CharSet=CharSet.Unicode)]
+    private static extern uint NetFileEnum(string server, string path, string user, uint level, out IntPtr buffer, uint maxlen, out uint read, out uint total, ref UIntPtr resume);
+    [DllImport("Netapi32.dll")] private static extern uint NetApiBufferFree(IntPtr buffer);
+    public static FileInfo3[] List(string server) {
+        var result = new List<FileInfo3>();
+        var ids = new HashSet<uint>();
+        var resumes = new HashSet<UIntPtr>();
+        UIntPtr resume = UIntPtr.Zero;
+        uint status;
+        do {
+            IntPtr buffer = IntPtr.Zero;
+            uint read, total;
+            try {
+                status = NetFileEnum(server, null, null, 3, out buffer, uint.MaxValue, out read, out total, ref resume);
+                if (status != 0 && status != 234) throw new System.ComponentModel.Win32Exception((int)status);
+                if (read > 0 && buffer == IntPtr.Zero) throw new InvalidOperationException("Missing RPC buffer");
+                if (status == 234 && (read == 0 || !resumes.Add(resume))) throw new InvalidOperationException("Incomplete RPC enumeration");
+                int size = Marshal.SizeOf(typeof(FileInfo3));
+                for (uint i = 0; i < read; i++) {
+                    var f = (FileInfo3)Marshal.PtrToStructure(IntPtr.Add(buffer, checked((int)i * size)), typeof(FileInfo3));
+                    if (String.IsNullOrEmpty(f.Path) || !ids.Add(f.FileId)) throw new InvalidOperationException("Invalid or duplicate RPC file record");
+                    result.Add(f);
+                }
+            } finally { if (buffer != IntPtr.Zero) NetApiBufferFree(buffer); }
+        } while (status == 234);
+        return result.ToArray();
+    }
+}
+'@
+        Add-Type -TypeDefinition $rpcSource -ErrorAction Stop
+    }
+    return [RdsFsRpcReader]::List(('\\' + $targetHost))
+}
+
+function Get-FSLogixRpcDiagnostic([string]$targetHost, [System.Management.Automation.PSCredential]$cred, [string]$selectedPath) {
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    # Sequential snapshots are diagnostic only. They are NOT an atomic view.
+    $before = Get-FSLogixSnapshot $targetHost $cred
+    $rpc = @(Get-FSLogixRpcFiles $targetHost)
+    $after = Get-FSLogixSnapshot $targetHost $cred
+    $a = @($before.Rows | Where-Object { $_.Path -ceq $selectedPath })
+    $b = @($after.Rows | Where-Object { $_.Path -ceq $selectedPath })
+    if ($a.Count -ne 1 -or $b.Count -ne 1) { throw 'Контейнер исчез или изменился. Обновите список.' }
+    if ($selectedPath -cnotmatch '^/[^\\:]+\.([vV][hH][dD][xX]?)$' -or ($selectedPath.Split('/') -contains '..') -or ($selectedPath.Split('/') -contains '.')) {
+        throw 'Неизвестный формат пути Samba. RPC-сопоставление запрещено.'
+    }
+    # Verified Samba convention for this deployment: /path -> C:\path.
+    # Preserve case; Linux paths are case-sensitive.
+    $rpcPath = 'C:' + $selectedPath.Replace('/','\')
+    $hits = @($rpc | Where-Object { $_.Path -ceq $rpcPath })
+    $timeValid = ($a[0].OpenedAtValid -and $b[0].OpenedAtValid)
+    $stable = ($timeValid -and $a[0].HandleCount -eq $b[0].HandleCount -and ($a[0].Pids -join ',') -ceq ($b[0].Pids -join ',') -and ($a[0].Uids -join ',') -ceq ($b[0].Uids -join ',') -and $a[0].OpenedAt -ceq $b[0].OpenedAt -and $a[0].Mode -ceq $b[0].Mode)
+    $countMatch = ($hits.Count -eq $b[0].HandleCount)
+    $ownerMatch = ($hits.Count -gt 0 -and @($hits | Where-Object { $_.UserName -ine $b[0].User }).Count -eq 0)
+    $lines = @(
+        "Samba: $selectedPath"
+        "RPC: $rpcPath"
+        "Дескрипторы Samba до / после: $($a[0].HandleCount) / $($b[0].HandleCount)"
+        "Дескрипторы RPC: $($hits.Count)"
+        "PID: $($b[0].Pids -join ', ')"
+        "Время открытия подтверждено: $timeValid"
+        "Некорректные значения до: $($a[0].InvalidOpenedAt -join '; ')"
+        "Некорректные значения после: $($b[0].InvalidOpenedAt -join '; ')"
+        "Стабильность сводных данных: $stable"
+        "Совпадение числа дескрипторов: $countMatch"
+        "Совпадение RPC-логина с именем файла: $ownerMatch"
+        ''
+    )
+    foreach ($f in $hits) { $lines += "File ID: $($f.FileId) | User: $($f.UserName) | Perms: $($f.Permissions) | Locks: $($f.Locks)" }
+    $lines += ''
+    $lines += 'Раздел RPC: сам по себе не проверяет RDS-сессии и подключение VHDX. Закрытие файлов отключено.'
+    return [pscustomobject]@{ Report=($lines -join "`r`n"); Matched=($stable -and $countMatch -and $ownerMatch) }
+}
+
+# --- Internal FSLogix recovery triage: diagnostics only, no close/detach ---
+function Get-FSLogixRecoveryAssessment([int]$sessionCount, [int]$localCount, [int]$registryCount, [int]$uncertaintyCount) {
+    # Classify evidence, never grant permission to mutate a profile.
+    if ($sessionCount -gt 0) {
+        $route = 'SESSION_PRESENT'; $next = 'User session exists; use normal sign-out if appropriate; do not unlock.'
+    } elseif ($localCount -gt 0) {
+        $route = 'RDSH_RECOVERY_CANDIDATE'; $next = 'Check sign-out completion, profile hive, FSLogix logs and exact mounted disk on named RDSH. Recover local state before SMB close.'
+    } elseif ($registryCount -gt 0) {
+        $route = 'REGISTRY_RESIDUE_CANDIDATE'; $next = 'Inspect FSLogix session registry and sign-out logs. Do not delete keys or close SMB files based on registry presence alone.'
+    } else {
+        $route = 'SMB_RESIDUE_CANDIDATE'; $next = 'If sign-out and absence of local attachment are independently verified, consider targeted RPC close in a controlled recovery operation.'
+    }
+    $status = if ($sessionCount -gt 0) { 'SESSION_PRESENT' } elseif ($uncertaintyCount -gt 0) { 'AUDIT_INCOMPLETE' } else { $route }
+    return [pscustomobject]@{ Status=$status; Route=$route; Next=$next }
+}
+function Get-FSLogixSafetyDiagnostic([string]$targetHost, [System.Management.Automation.PSCredential]$cred, [string]$selectedPath) {
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    if ($null -eq $script:fsSite -or @($script:fsSite.SshHosts) -notcontains $targetHost) { throw 'FSLogix site scope unavailable.' }
+    $expected=@($script:fsExpectedHosts)
+    $configured=@($script:allowedBrokers | ForEach-Object {$script:hostsByBroker[$_]} | Sort-Object -Unique)
+    if ($expected.Count -eq 0 -or $expected.Count -ne $configured.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $configured).Count -ne 0) { throw 'RBAC and FSLogix site scopes differ.' }
+    $pattern='^'+[regex]::Escape([string]$script:fsSite.SambaRoot)+'/([^/\\:]+)_(S-1-5-21-(?:[0-9]+-){3}[0-9]+)/[Pp][Rr][Oo][Ff][Ii][Ll][Ee]_([^/\\:]+)\.[vV][hH][dD][xX]$'
+    if ($selectedPath -cnotmatch $pattern) { throw 'Unsupported profile path; SID cannot be verified.' }
+    $user = $Matches[1]; $sid = $Matches[2]; $fileUser = $Matches[3]
+    if ($user -ine $fileUser -or $sid -notmatch ('^'+[regex]::Escape([string]$script:fsSite.DomainSid)+'-[0-9]+$')) { throw 'Profile name or domain SID differs.' }
+    $account = (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value
+    if (($account -split '\\')[-1] -ine $user) { throw 'SID translation does not match profile username.' }
+    $rpcDiag = Get-FSLogixRpcDiagnostic $targetHost $cred $selectedPath
+    $blocks = [System.Collections.Generic.List[string]]::new()
+    $evidence = [System.Collections.Generic.List[string]]::new()
+    $sessionTotal = 0; $localTotal = 0; $registryTotal = 0
+    $mountHosts = [System.Collections.Generic.List[string]]::new()
+    $busyHosts = [System.Collections.Generic.List[string]]::new()
+    $selectedClients = [System.Collections.Generic.List[string]]::new()
+    $uncPath = [string]$script:fsSite.ProfileUnc + '\' + $selectedPath.Substring($script:fsSite.SambaRoot.Length+1).Replace('/','\')
+    if (-not $rpcDiag.Matched) { $blocks.Add('Samba/RPC summary mismatch.') }
+    $knownIps=$script:fsKnownIps
+    $remoteErrors = @()
+    $options = New-PSSessionOption -OpenTimeout 10000 -OperationTimeout 30000
+    $audit = @(Invoke-Command -ComputerName $expected -ThrottleLimit 8 -SessionOption $options -ErrorAction Continue -ErrorVariable remoteErrors -ArgumentList $sid,$user,$uncPath -ScriptBlock {
+        param([string]$targetSid,[string]$targetUser,[string]$targetPath)
+        $ErrorActionPreference = 'Stop'
+        $profiles = @(Get-CimInstance Win32_UserProfile | Where-Object { $_.Loaded -and -not $_.Special })
+        $sessions = @(Get-ChildItem 'HKLM:\SOFTWARE\FSLogix\Profiles\Sessions' -ErrorAction Stop)
+        $config = Get-ItemProperty 'HKLM:\SOFTWARE\FSLogix\Profiles' -ErrorAction Stop
+        $appsKey = 'HKLM:\SOFTWARE\FSLogix\Apps'
+        $cleanup = if (Test-Path -LiteralPath $appsKey -ErrorAction Stop) { (Get-ItemProperty -LiteralPath $appsKey -ErrorAction Stop).CleanupInvalidSessions } else { $null }
+        $hiveLoaded = (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $targetSid) -ErrorAction Stop) -or (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $targetSid + '_Classes') -ErrorAction Stop)
+        $service = (Get-Service frxsvc -ErrorAction Stop).Status.ToString()
+        $disk = @(@('list vdisk','exit') | diskpart.exe)
+        $diskCode = $LASTEXITCODE
+        $frx = @(& 'C:\Program Files\FSLogix\Apps\frx.exe' list-redirects)
+        $frxCode = $LASTEXITCODE
+        # Any disk row containing this SID is a blocker; zero parsed rows is not proof of absence.
+        $sidPattern = [regex]::Escape($targetSid) + '(?![0-9])'
+        $userPattern = '\\Users\\' + [regex]::Escape($targetUser) + '(?:\\|\s|$)'
+        [pscustomobject]@{
+            Server=$env:COMPUTERNAME; Service=$service; Enabled=$config.Enabled
+            VHDLocations=@($config.VHDLocations); CCDLocations=@($config.CCDLocations)
+            CleanupInvalidSessions=$cleanup; HiveLoaded=[bool]$hiveLoaded
+            LoadedHit=@($profiles | Where-Object { $_.SID -eq $targetSid }).Count
+            RegistryHit=@($sessions | Where-Object { $_.PSChildName -eq $targetSid }).Count
+            DiskHit=@($disk | Where-Object { $_ -match $sidPattern }).Count
+            ExactDiskHit=@($disk | Where-Object { [string]$_ -match ('(?i)\s' + [regex]::Escape($targetPath) + '\s*$') }).Count
+            RedirectHit=@($frx | Where-Object { $_ -match $sidPattern -or $_ -match $userPattern }).Count
+            DiskCount=@($disk | Where-Object { $_ -match '\.vhdx?\s*$' }).Count
+            RedirectCount=@($frx | Where-Object { $_ -match '=>\s+\\Device\\HarddiskVolume\d+\\Profile\s*$' }).Count
+            TargetDiskLines=@($disk | Where-Object { $_ -match $sidPattern })
+            TargetRedirectLines=@($frx | Where-Object { $_ -match $sidPattern -or $_ -match $userPattern })
+            DiskExit=$diskCode; FrxExit=$frxCode; DiskLines=$disk.Count; FrxLines=$frx.Count
         }
-        $res = Invoke-SSHCommand -SSHSession $sess -Command $fullCmd -TimeOut 20 -ErrorAction Stop
-        return ($res.Output -join "`n")
-    } finally {
-        Remove-SSHSession -SSHSession $sess | Out-Null
+    })
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("SID: $sid | $account")
+    $lines.Add("RDSH WinRM: $($audit.Count) / $($expected.Count); errors: $($remoteErrors.Count)")
+    $lines.Add('Server | WTS hits | Loaded | Registry | Disk hits | Redirect hits | Disk/FRX total | HKU | CleanupInvalidSessions')
+    if ($remoteErrors.Count -gt 0 -or $audit.Count -ne $expected.Count) { $blocks.Add('Incomplete WinRM audit.') }
+    foreach ($hostName in $expected) {
+        $short = $hostName.Split('.')[0]
+        $rows = @($audit | Where-Object { $_.Server -ieq $short -and $_.PSComputerName -ieq $hostName })
+        $wtsCount = '?'
+        try {
+            $wts = @([RdsWts]::ListForProfileAudit($hostName))
+            foreach ($transition in @($wts | Where-Object { $_.State -notin @(0,1,4) })) {
+                $blocks.Add("${short}: transitional/unclassified WTS state $($transition.State), ID=$($transition.Id).")
+            }
+            foreach ($anonymous in @($wts | Where-Object { [string]::IsNullOrWhiteSpace($_.User) -and $_.State -in @(0,4) })) {
+                $blocks.Add("${short}: WTS identity missing, ID=$($anonymous.Id).")
+            }
+            $wtsHits = @($wts | Where-Object { $_.User -ieq $user })
+            $wtsCount = $wtsHits.Count
+            if ($wtsCount -gt 0) {
+                $sessionTotal += $wtsCount
+                $evidence.Add("${short}: WTS user session found.")
+                foreach ($hit in $wtsHits) {
+                    $stateName = switch ([int]$hit.State) { 0 {'Active'} 1 {'Connected'} 4 {'Disconnected'} default { 'Unknown' } }
+                    $lines.Add("WTS detail: $short | ID=$($hit.Id) | State=$stateName ($($hit.State)) | $($hit.Domain)\$($hit.User)")
+                }
+            }
+        } catch { $blocks.Add("${short}: WTS query failed: $($_.Exception.Message)") }
+        if ($rows.Count -ne 1) { $blocks.Add("${short}: missing/duplicate WinRM result."); $lines.Add("$short | $wtsCount | UNKNOWN"); continue }
+        $r = $rows[0]
+        $cleanupText = if ($null -eq $r.CleanupInvalidSessions) { 'default(0)' } else { [string]$r.CleanupInvalidSessions }
+        $lines.Add("$short | $wtsCount | $($r.LoadedHit) | $($r.RegistryHit) | $($r.DiskHit) | $($r.RedirectHit) | $($r.DiskCount)/$($r.RedirectCount) | $($r.HiveLoaded) | $cleanupText")
+        if ($r.Service -ne 'Running' -or $r.Enabled -ne 1 -or @($r.VHDLocations).Count -ne 1 -or [string]$r.VHDLocations[0] -ine $script:fsSite.ProfileUnc -or @($r.CCDLocations | Where-Object { $_ }).Count -gt 0) { $blocks.Add("${short}: unexpected FSLogix configuration.") }
+        if ($null -eq $r.DiskExit -or $null -eq $r.FrxExit -or $r.DiskExit -ne 0 -or $r.FrxExit -ne 0 -or $r.DiskLines -lt 1 -or $r.FrxLines -lt 1) { $blocks.Add("${short}: incomplete disk/redirect output.") }
+        if ($r.DiskHit -ne $r.ExactDiskHit -or $r.ExactDiskHit -gt 1) { $blocks.Add("${short}: ambiguous target disk path or multiple target disks.") }
+        if ($r.ExactDiskHit -eq 1) { $mountHosts.Add($hostName) }
+        if ($r.LoadedHit -gt 0 -or $r.HiveLoaded -eq $true -or $r.RedirectHit -gt 0) { $busyHosts.Add($hostName) }
+        if ($r.DiskCount -ne $r.RedirectCount) {
+            # A single exact target mount without redirects is the recovery scenario, not an inventory failure by itself.
+            if ($r.ExactDiskHit -eq 1 -and $r.DiskHit -eq 1 -and $r.RedirectHit -eq 0 -and $r.LoadedHit -eq 0 -and -not $r.HiveLoaded -and $r.DiskCount -eq ($r.RedirectCount + 1)) {
+                $evidence.Add("${short}: exact target disk accounts for the observed extra mount; no target redirect observed.")
+            } else { $blocks.Add("${short}: unexplained disk/redirect count difference.") }
+        }
+        if ($r.LoadedHit -gt 0 -or $r.DiskHit -gt 0 -or $r.RedirectHit -gt 0 -or $r.HiveLoaded -eq $true) {
+            $localTotal++
+            $evidence.Add("${short}: local profile/disk evidence: Loaded=$($r.LoadedHit); HKU=$($r.HiveLoaded); Disk=$($r.DiskHit); Redirect=$($r.RedirectHit).")
+            foreach ($diskLine in @($r.TargetDiskLines)) { $lines.Add("  Disk evidence: $diskLine") }
+            foreach ($redirectLine in @($r.TargetRedirectLines)) { $lines.Add("  FRX evidence: $redirectLine") }
+        }
+        if ($r.RegistryHit -gt 0) { $registryTotal++; $evidence.Add("${short}: FSLogix session registry entry exists; may be stale.") }
     }
+    # Full Samba snapshot includes sessions and tree connections; no inference from PID alone.
+    $full = Get-FSLogixSnapshot $targetHost $cred $true
+    $doc = $full.RawDocument
+    if ($full.InvalidTimeCount -gt 0) {
+        $blocks.Add("Samba snapshot contains $($full.InvalidTimeCount) invalid opened_at values.")
+        foreach ($badRow in @($full.Rows | Where-Object { -not $_.OpenedAtValid })) {
+            $lines.Add("Invalid opened_at: $($badRow.Path) | $($badRow.InvalidOpenedAt -join '; ')")
+        }
+    }
+    if ($doc.sessions -isnot [pscustomobject] -or $doc.tcons -isnot [pscustomobject]) { throw 'Full Samba JSON lacks sessions/tcons.' }
+    $clients = @($doc.tcons.PSObject.Properties | ForEach-Object { $_.Value } | Where-Object { $_.service -ceq $script:fsSite.ProfileShare })
+    $lines.Add('Samba profiles clients:')
+    foreach ($clientIp in @($clients | ForEach-Object { [string]$_.machine } | Sort-Object -Unique)) {
+        if (-not $knownIps.ContainsKey($clientIp)) { $blocks.Add("Unknown SMB client: $clientIp"); $lines.Add("$clientIp : UNKNOWN") }
+        else { $lines.Add("$clientIp : $($knownIps[$clientIp])") }
+    }
+    $file = $doc.open_files.PSObject.Properties[$selectedPath]
+    if ($null -eq $file -or $file.Name -cne $selectedPath) { $blocks.Add('Selected file vanished or path changed.') }
+    else {
+        foreach ($entry in $file.Value.opens.PSObject.Properties) {
+            $o = $entry.Value
+            $matchesSmb = @($doc.sessions.PSObject.Properties | ForEach-Object { $_.Value } | Where-Object { [string]$_.server_id.pid -ceq [string]$o.server_id.pid -and [string]$_.server_id.unique_id -ceq [string]$o.server_id.unique_id -and [string]$_.uid -ceq [string]$o.uid -and $_.username -ieq $user })
+            if ($matchesSmb.Count -ne 1) { $blocks.Add('Ambiguous/missing SMB session for selected handle.'); continue }
+            $s = $matchesSmb[0]
+            $trees = @($clients | Where-Object { [string]$_.session_id -ceq [string]$s.session_id -and [string]$_.server_id.pid -ceq [string]$o.server_id.pid -and [string]$_.server_id.unique_id -ceq [string]$o.server_id.unique_id -and $_.machine -ceq $s.remote_machine })
+            $lines.Add("Handle $($entry.Name): $($s.username) @ $($s.remote_machine); matching trees: $($trees.Count)")
+            if ($trees.Count -ne 1 -or -not $knownIps.ContainsKey([string]$s.remote_machine)) { $blocks.Add('Selected handle client not uniquely verified.') }
+            else { $selectedClients.Add([string]$knownIps[[string]$s.remote_machine]) }
+        }
+    }
+    $lines.Add(''); $lines.Add('RPC comparison (earlier non-atomic snapshots):'); $lines.Add($rpcDiag.Report)
+    $assessment = Get-FSLogixRecoveryAssessment $sessionTotal $localTotal $registryTotal $blocks.Count
+    $lines.Add(''); $lines.Add('Recovery assessment (NOT authorization):')
+    $lines.Add("Status: $($assessment.Status)")
+    $lines.Add("Observed route: $($assessment.Route)")
+    $lines.Add("Next: $($assessment.Next)")
+    $lines.Add("Session hits: $sessionTotal; RDSH with local evidence: $localTotal; RDSH with registry evidence: $registryTotal; audit uncertainties: $($blocks.Count)")
+    $lines.Add(''); $lines.Add('Observed evidence:')
+    if ($evidence.Count -eq 0) { $lines.Add('No local profile evidence observed; absence is not proven.') }
+    else { foreach ($item in $evidence) { $lines.Add($item) } }
+    $lines.Add(''); $lines.Add('Audit uncertainties:')
+    if ($blocks.Count -eq 0) { $lines.Add('None detected by these limited checks.') }
+    else { foreach ($block in $blocks) { $lines.Add($block) } }
+    $lines.Add('Non-atomic read-only audit; this report is not authorization. Reconnects, enumeration gaps and stale data remain possible.')
+    return [pscustomobject]@{ Report=($lines -join "`r`n"); BlockCount=$blocks.Count; Status=$assessment.Status; Route=$assessment.Route; User=$user; SID=$sid; Account=$account; UNC=$uncPath; SessionCount=$sessionTotal; RegistryCount=$registryTotal; MountHosts=@($mountHosts.ToArray()); BusyHosts=@($busyHosts.ToArray()); SelectedClients=@($selectedClients.ToArray() | Sort-Object -Unique); Servers=$expected }
+}
+
+# Local diagnostic reports only; not a tamper-resistant operational audit trail.
+function Save-FSLogixDiagnosticReport([string]$targetHost, [string]$selectedPath, [datetimeoffset]$startedUtc, [string]$status, [string]$report) {
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    $localRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localRoot)) { throw 'LocalApplicationData unavailable.' }
+    $logDirectory = Join-Path (Join-Path $localRoot 'RDSControlCenter') 'FSLogix-Diagnostics'
+    [void][IO.Directory]::CreateDirectory($logDirectory)
+    $finishedUtc = [DateTimeOffset]::UtcNow
+    $fileName = 'FSLogix-{0}-{1}.txt' -f $finishedUtc.ToString('yyyyMMddTHHmmssfffZ',[Globalization.CultureInfo]::InvariantCulture),([guid]::NewGuid().ToString('N'))
+    $destination = Join-Path $logDirectory $fileName
+    $temporary = $destination + '.tmp'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $operatorName = $identity.Name; $operatorSid = $identity.User.Value } finally { $identity.Dispose() }
+    $body = @(
+        'RDSControlCenter FSLogix recovery triage RC2'
+        "Started UTC: $($startedUtc.ToUniversalTime().ToString('o'))"
+        "Finished UTC: $($finishedUtc.ToString('o'))"
+        "Operator: $operatorName | $operatorSid"
+        "Workstation: $env:COMPUTERNAME"
+        "FSLogix server: $targetHost"
+        "Selected path: $selectedPath"
+        "Status: $status"
+        'Action: READ ONLY; file close disabled.'
+        ''
+        $report
+    ) -join "`r`n"
+    try {
+        $encoding = New-Object System.Text.UTF8Encoding($true)
+        $stream = [IO.File]::Open($temporary,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $preamble = $encoding.GetPreamble(); $bytes = $encoding.GetBytes($body)
+            $stream.Write($preamble,0,$preamble.Length); $stream.Write($bytes,0,$bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($temporary,$destination)
+    } catch {
+        if ([IO.File]::Exists($temporary)) { try { [IO.File]::Delete($temporary) } catch {} }
+        throw
+    }
+    return $destination
+}
+
+# --- Protected recovery log writer ---
+function Write-FSLogixRecoveryLog([IO.StreamWriter]$writer, [string]$message) {
+    $writer.WriteLine(('{0} | {1}' -f [DateTimeOffset]::UtcNow.ToString('o'),$message))
+    $writer.Flush()
+    $writer.BaseStream.Flush($true)
+}
+
+# --- RC2: selected profile normal detach, explicit externally established maintenance window. ---
+# RDP deny was tested, but SMB exclusion is not proven. The operator must independently establish it.
+$script:fsMaintenanceRecoverySid = $RecoverySid
+$script:fsSelectedDetachEnabled = ($null -ne $script:fsSite -and -not [string]::IsNullOrWhiteSpace($script:fsMaintenanceRecoverySid))
+# Does NOT change AD, local user rights, GPO, ACL or Samba. Forced RPC close is not implemented.
+$script:fsRecoveryLsaSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+public static class RdsRecoveryLsa11 {
+    [StructLayout(LayoutKind.Sequential)] struct Attr { public uint Length; public IntPtr Root,Name; public uint Attributes; public IntPtr Security,Quality; }
+    [StructLayout(LayoutKind.Sequential)] struct UString { public ushort Length,MaximumLength; public IntPtr Buffer; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref Attr attrs, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaEnumerateAccountRights(IntPtr policy, byte[] sid, out IntPtr rights, out uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaFreeMemory(IntPtr p);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr p);
+    [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+    static void Check(uint status) { if(status!=0) throw new System.ComponentModel.Win32Exception((int)LsaNtStatusToWinError(status)); }
+    public static string[] Rights(string text) {
+        var sid=new SecurityIdentifier(text); byte[] bytes=new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes,0);
+        var a=new Attr(); a.Length=(uint)Marshal.SizeOf(typeof(Attr)); IntPtr h=IntPtr.Zero,p=IntPtr.Zero;
+        try {
+            Check(LsaOpenPolicy(IntPtr.Zero,ref a,0x800,out h)); uint count; uint status=LsaEnumerateAccountRights(h,bytes,out p,out count);
+            if(status==0xc0000034) return new string[0]; Check(status);
+            if(count>1000 || (count!=0 && p==IntPtr.Zero)) throw new InvalidOperationException("Invalid LSA buffer");
+            var result=new List<string>(); int size=Marshal.SizeOf(typeof(UString));
+            for(int i=0;i<count;i++) { var v=(UString)Marshal.PtrToStructure(IntPtr.Add(p,i*size),typeof(UString)); if(v.Buffer==IntPtr.Zero || v.Length%2!=0 || v.Length>v.MaximumLength) throw new InvalidOperationException("Invalid LSA string"); result.Add(Marshal.PtrToStringUni(v.Buffer,v.Length/2)); }
+            return result.ToArray();
+        } finally { if(p!=IntPtr.Zero)LsaFreeMemory(p); if(h!=IntPtr.Zero)LsaClose(h); }
+    }
+}
+'@
+$script:fsRecoveryWtsSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class RdsRecoveryWts11 {
+ [StructLayout(LayoutKind.Sequential)] struct E {public int Id; public IntPtr Name; public int State;}
+ public class S {public int Id,State; public string User;}
+ [DllImport("wtsapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);
+ [DllImport("wtsapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr h,int id,int c,out IntPtr p,out int n);
+ [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+ static Exception Error(){return new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
+ public static S[] List(){IntPtr p=IntPtr.Zero;int n;try{if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out n))throw Error();if(n<0||(n>0&&p==IntPtr.Zero))throw new InvalidOperationException();var list=new List<S>();int size=Marshal.SizeOf(typeof(E));for(int i=0;i<n;i++){var e=(E)Marshal.PtrToStructure(IntPtr.Add(p,checked(i*size)),typeof(E));if(e.Id<=0||e.State==6)continue;IntPtr q=IntPtr.Zero;int b;try{if(!WTSQuerySessionInformationW(IntPtr.Zero,e.Id,5,out q,out b))throw Error();if(b<0||(b>0&&q==IntPtr.Zero))throw new InvalidOperationException();list.Add(new S{Id=e.Id,State=e.State,User=q==IntPtr.Zero?"":Marshal.PtrToStringUni(q)});}finally{if(q!=IntPtr.Zero)WTSFreeMemory(q);}}return list.ToArray();}finally{if(p!=IntPtr.Zero)WTSFreeMemory(p);}}
+}
+'@
+function Get-FSLogixAdmissionGate($diag) {
+    $ErrorActionPreference = 'Stop'
+    if (-not $script:isFullAdmin) { throw 'Access denied.' }
+    if ($null -eq $script:fsSite -or $diag.SID -notmatch ('^'+[regex]::Escape([string]$script:fsSite.DomainSid)+'-[0-9]+$') -or @($diag.Servers).Count -ne @($script:fsExpectedHosts).Count -or @(Compare-Object -ReferenceObject $script:fsExpectedHosts -DifferenceObject @($diag.Servers)).Count -ne 0) { throw 'Invalid admission scope.' }
+    $rows = @(Invoke-Command -ComputerName $diag.Servers -ThrottleLimit 8 -ErrorAction Stop -ArgumentList $diag.SID,$script:fsRecoveryLsaSource -ScriptBlock {
+        param($sid,$source)
+        $ErrorActionPreference='Stop'
+        if (-not ('RdsRecoveryLsa11' -as [type])) { Add-Type -TypeDefinition $source -ErrorAction Stop }
+        $rights=@([RdsRecoveryLsa11]::Rights($sid))
+        [pscustomobject]@{ Server=$env:COMPUTERNAME; DenyRdp=($rights -contains 'SeDenyRemoteInteractiveLogonRight'); DenyLocal=($rights -contains 'SeDenyInteractiveLogonRight') }
+    })
+    if ($rows.Count -ne @($script:fsExpectedHosts).Count) { throw 'Incomplete LSA inventory.' }
+    foreach ($server in $diag.Servers) {
+        if (@($rows | Where-Object { $_.Server -ieq $server.Split('.')[0] -and $_.PSComputerName -ieq $server }).Count -ne 1) { throw 'Invalid LSA response identity.' }
+    }
+    # Account disabled on all known DCs; never modify it. Direct local denies are required separately.
+    Import-Module ActiveDirectory -ErrorAction Stop
+    $dcs=@(Get-ADDomainController -Filter * -Server $script:fsSite.DomainDns -ErrorAction Stop)
+    $dcNames=@($dcs | ForEach-Object {$_.HostName.ToLowerInvariant()} | Sort-Object -Unique)
+    if ($dcs.Count -ne @($script:fsSite.Controllers).Count -or @(Compare-Object -ReferenceObject @($script:fsSite.Controllers) -DifferenceObject $dcNames).Count -ne 0) { throw 'DC inventory differs from approved scope; admission not confirmed.' }
+    $enabled=@(foreach($dc in $dcs) { $u=Get-ADUser -Identity $diag.SID -Server $dc.HostName -Properties Enabled -ErrorAction Stop; if ($u.Enabled -ne $false -or $u.SID.Value -ne $diag.SID) { $dc.HostName } })
+    $missing=@($rows | Where-Object { $_.DenyRdp -ne $true -or $_.DenyLocal -ne $true })
+    [pscustomobject]@{ Ready=($missing.Count -eq 0 -and $enabled.Count -eq 0); Rows=$rows; Missing=@($missing | ForEach-Object {$_.Server}); EnabledDCs=$enabled; DCCount=$dcs.Count }
+}
+function Get-FSLogixDetachBlockers($diag) {
+    $reasons=[System.Collections.Generic.List[string]]::new()
+    if ($script:fsSelectedDetachEnabled -and $diag.SID -ne $script:fsMaintenanceRecoverySid) { $reasons.Add('SID выбранного профиля отличается от SID окна обслуживания.'); }
+    if ($diag.SessionCount -gt 0) { $reasons.Add('Есть RDS-сессия пользователя. Выполните штатный выход; Unlock запрещён.') }
+    if ($diag.BlockCount -ne 0) { $reasons.Add('Диагностика неполная или есть неопределённости.') }
+    if (@($diag.BusyHosts).Count -ne 0) { $reasons.Add('Загруженный профиль, HKU или FRX: ' + ($diag.BusyHosts -join ', ')) }
+    if (@($diag.MountHosts).Count -ne 1) { $reasons.Add('Для штатного отмонтирования нужен один точно установленный RDSH с VHDX. При нуле — только SMB-остаток; принудительное закрытие рабочих файлов пока выключено.') }
+    elseif (@($diag.SelectedClients).Count -ne 1 -or $diag.SelectedClients[0] -ine $diag.MountHosts[0]) { $reasons.Add('SMB-клиент не совпадает с RDSH, на котором обнаружен диск.') }
+    $expectedPath=[string]$script:fsSite.ProfileUnc + '\' + $diag.User + '_' + $diag.SID + '\Profile_' + $diag.User + '.VHDX'
+    if ($diag.UNC -ine $expectedPath -or $diag.User -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' -or $diag.Account -ine ([string]$script:fsSite.DomainNetbios + '\' + $diag.User)) { $reasons.Add('Неподдерживаемый формат имени, пути или домена.') }
+    # Registry residue alone is not a loaded profile. It is not deleted by this feature.
+    return $reasons.ToArray()
+}
+# Dedicated protected log for mutation: no ordinary user access, no automatic elevation.
+function Open-FSLogixRecoveryAudit([string]$id) {
+    $ErrorActionPreference='Stop'
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try { if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Для рабочего восстановления требуется повышенный административный контекст для защищённого журнала. Обычная диагностика работает без него.' } } finally {$identity.Dispose()}
+    $root=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'RDSControlCenter-Recovery-Audit'
+    $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'); $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    if (-not [IO.Directory]::Exists($root)) {
+        $acl=[Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner($admins)
+        foreach($who in @($admins,$system)) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($who,'FullControl','ContainerInherit,ObjectInherit','None','Allow')) }
+        [void][IO.Directory]::CreateDirectory($root,$acl)
+    }
+    $item=Get-Item -LiteralPath $root -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Audit directory is a reparse point.' }
+    $acl=Get-Acl -LiteralPath $root
+    if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @($admins.Value,$system.Value)) { throw 'Audit directory security is not confirmed.' }
+    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 2 -or @($rules | Where-Object { $_.IdentityReference.Value -notin @($admins.Value,$system.Value) -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' -or $_.InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or $_.PropagationFlags -ne 'None' }).Count -ne 0 -or @($rules | ForEach-Object {$_.IdentityReference.Value} | Sort-Object -Unique).Count -ne 2) { throw 'Unexpected audit directory ACL.' }
+    $path=Join-Path $root ('Detach-' + $id + '.txt')
+    $stream=[IO.File]::Open($path,'CreateNew','Write','Read')
+    try { $writer=[IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($true)); return [pscustomobject]@{Path=$path; Writer=$writer} } catch { $stream.Dispose(); throw }
+}
+function Invoke-FSLogixSelectedDetach([string]$targetHost,[System.Management.Automation.PSCredential]$cred,[string]$selectedPath,$initial) {
+    $ErrorActionPreference='Stop'
+    if (-not $script:fsSelectedDetachEnabled -or -not $script:isFullAdmin -or $targetHost -ine $script:fsSite.RecoveryHost -or $initial.SID -ne $script:fsMaintenanceRecoverySid) { throw 'Selected profile is outside the explicit maintenance scope.' }
+    $id=[guid]::NewGuid().ToString('N'); $audit=Open-FSLogixRecoveryAudit $id; $w=$audit.Writer
+    try {
+        $operator=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ($operator -ine $script:fsSite.RecoveryOperator -or [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $script:fsSite.RecoveryOperatorSid) { throw 'Recovery operator is outside the configured executor scope.' }
+        Write-FSLogixRecoveryLog $w "START; selected=$selectedPath; operator=$operator; maintenance SID=$script:fsMaintenanceRecoverySid; external isolation confirmed by operator, not measured; normal detach only; no NetFileClose"
+        $d=Get-FSLogixSafetyDiagnostic $targetHost $cred $selectedPath
+        $reasons=@(Get-FSLogixDetachBlockers $d)
+        if ($reasons.Count -ne 0 -or $d.SID -ne $initial.SID -or $d.UNC -cne $initial.UNC -or $d.MountHosts[0] -ine $initial.MountHosts[0]) { throw ('Fresh audit failed or identity changed: ' + ($reasons -join '; ')) }
+        if ($d.Account -ieq $operator) { throw 'Cannot recover own profile.' }
+        $gate=Get-FSLogixAdmissionGate $d
+        if (-not $gate.Ready -or $d.SID -ne $script:fsMaintenanceRecoverySid) { throw 'Admission gate or maintenance SID is not confirmed; no detach.' }
+        # Repeat live WTS checks after admission verification; fail closed on ambiguity.
+        foreach($server in $d.Servers) {
+            $sessions=@([RdsWts]::ListForProfileAudit($server))
+            if (@($sessions | Where-Object { $_.User -ieq $d.User -or $_.State -notin @(0,1,4) -or ([string]::IsNullOrWhiteSpace($_.User) -and $_.State -in @(0,4)) }).Count -ne 0) { throw "WTS changed on $server; no detach." }
+        }
+        $server=$d.MountHosts[0]; $short=$server.Split('.')[0]; $path=$d.UNC
+        # All interpolated values are passed as serialized data; no user path is interpolated as executable code.
+        $payload=[pscustomobject]@{Path=$path; SID=$d.SID; User=$d.User; Server=$short; Operator=$operator; OperatorSid=$script:fsSite.RecoveryOperatorSid; ProfileUnc=$script:fsSite.ProfileUnc; Lsa=$script:fsRecoveryLsaSource; Wts= $script:fsRecoveryWtsSource}
+        $data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Compress -Depth 3)))
+        $worker=@'
+$ErrorActionPreference='Stop'
+try {
+    $d=ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__DATA__')))
+    if ($env:COMPUTERNAME -ine $d.Server -or [Security.Principal.WindowsIdentity]::GetCurrent().Name -ine $d.Operator -or [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $d.OperatorSid) { exit 10 }
+    if ($d.SID -notmatch '^S-1-5-21-(?:[0-9]+-){3}[0-9]+$' -or $d.User -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { exit 11 }
+    $base=[string]$d.ProfileUnc + '\' + $d.User + '_' + $d.SID + '\Profile_' + $d.User
+    if ($d.Path -ine ($base + '.VHDX')) { exit 11 }
+    Add-Type -TypeDefinition $d.Lsa -ErrorAction Stop
+    $r=@([RdsRecoveryLsa11]::Rights($d.SID)); if ($r -notcontains 'SeDenyRemoteInteractiveLogonRight' -or $r -notcontains 'SeDenyInteractiveLogonRight') { exit 12 }
+    Add-Type -TypeDefinition $d.Wts -ErrorAction Stop
+    $sessions=@([RdsRecoveryWts11]::List())
+    if (@($sessions | Where-Object { $_.User -ieq $d.User -or $_.State -notin @(0,1,4) -or ([string]::IsNullOrWhiteSpace($_.User) -and $_.State -in @(0,4)) }).Count -ne 0) { exit 13 }
+    if (@(Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $d.SID -and $_.Loaded }).Count -ne 0 -or (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $d.SID)) -or (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $d.SID + '_Classes'))) { exit 14 }
+    $frx=@(& 'C:\Program Files\FSLogix\Apps\frx.exe' list-redirects); if ($LASTEXITCODE -ne 0 -or $frx.Count -lt 1) { exit 15 }
+    if (@($frx | Where-Object { $_ -match ([regex]::Escape($d.SID) + '(?![0-9])') -or $_ -match ('\\Users\\' + [regex]::Escape($d.User) + '(?:\\|\s|$)') }).Count -ne 0) { exit 15 }
+    $item=Get-Item -LiteralPath $d.Path; $dir=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($d.Path)); if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-Acl -LiteralPath $d.Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $d.SID) { exit 16 }
+    $disk=@(Storage\Get-DiskImage -ImagePath $d.Path); if ($disk.Count -ne 1 -or $disk[0].ImagePath -ine $d.Path -or $disk[0].Attached -ne $true) { exit 17 }
+    Storage\Dismount-DiskImage -ImagePath $d.Path -ErrorAction Stop | Out-Null
+    $disk=@(Storage\Get-DiskImage -ImagePath $d.Path); if ($disk.Count -ne 1 -or $disk[0].ImagePath -ine $d.Path -or $disk[0].Attached -ne $false) { exit 18 }
+    exit 0
+} catch { exit 20 }
+'@
+        $worker=$worker.Replace('__DATA__',$data)
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+        # Task action command line limit; do not register an oversized or truncated command.
+        if ($encoded.Length -gt 28000) { throw 'Worker too large for task action; no detach.' }
+        $name='RDSManager-Selected-Detach-' + $id
+        Write-FSLogixRecoveryLog $w "INTENT; DETACH; server=$server; task=$name; SID=$($d.SID); admission=$($d.Servers.Count)/$($d.Servers.Count); DCs=$($gate.DCCount)"
+        $result=Invoke-Command -ComputerName $server -ErrorAction Stop -ArgumentList $short,$name,$encoded,$operator -ScriptBlock {
+            param($hostExpected,$taskName,$code,$op)
+            $ErrorActionPreference='Stop'
+            if ($env:COMPUTERNAME -ine $hostExpected -or $taskName -notmatch '^RDSManager-Selected-Detach-[a-f0-9]{32}$' -or $op -notmatch '^[A-Za-z0-9-]+\\[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { throw 'Invalid task scope.' }
+            $opPattern='^\s*>?\s*'+[regex]::Escape(($op -split '\\')[-1])+'\s+'; $q=@(quser.exe 2>&1 | ForEach-Object { "$_" }); if ($LASTEXITCODE -ne 0 -or @($q | Where-Object {$_ -match $opPattern}).Count -ne 1) { throw 'One existing configured operator session is required on the target RDSH.' }
+            $action=New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -NonInteractive -EncodedCommand $code"
+            $principal=New-ScheduledTaskPrincipal -UserId $op -LogonType Interactive -RunLevel Highest
+            $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+            $created=$false; $finished=$false
+            try {
+                Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null; $created=$true
+                $baseline=(Get-ScheduledTaskInfo -TaskName $taskName).LastRunTime; Start-ScheduledTask -TaskName $taskName
+                $deadline=(Get-Date).AddSeconds(140)
+                do { Start-Sleep -Milliseconds 500; $t=Get-ScheduledTask -TaskName $taskName; $i=Get-ScheduledTaskInfo -TaskName $taskName; if ($t.State -eq 'Ready' -and $i.LastRunTime -ne $baseline -and $i.LastTaskResult -ne 267009) { $finished=$true; break } } while ((Get-Date) -lt $deadline)
+                if (-not $finished) { throw "Task outcome unknown; retained: $taskName" }
+                [pscustomobject]@{ Code=[long]$i.LastTaskResult }
+            } finally { if ($created -and $finished) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false } }
+        }
+        if (@($result).Count -ne 1 -or $result.Code -ne 0) { throw "Detach failed or unknown (task result=$($result.Code)); do not close SMB handles." }
+        Write-FSLogixRecoveryLog $w 'DETACH command and local Attached=False confirmed'
+        # Independent post-check. No forced close on any outcome.
+        $rows=@(Invoke-Command -ComputerName $d.Servers -ThrottleLimit 8 -ErrorAction Stop -ArgumentList $d.SID,$d.User -ScriptBlock {
+            param($sid,$user)
+            $ErrorActionPreference='Stop'
+            $disks=@(@('list vdisk','exit') | diskpart.exe); if ($LASTEXITCODE -ne 0 -or $disks.Count -lt 3) {throw 'DiskPart failed'}
+            $frx=@(& 'C:\Program Files\FSLogix\Apps\frx.exe' list-redirects); if ($LASTEXITCODE -ne 0 -or $frx.Count -lt 1) {throw 'FRX failed'}
+            [pscustomobject]@{Server=$env:COMPUTERNAME; Disk=@($disks | Where-Object {$_ -match ([regex]::Escape($sid)+'(?![0-9])')}).Count; Redirect=@($frx | Where-Object {$_ -match ([regex]::Escape($sid)+'(?![0-9])') -or $_ -match ('\\Users\\'+[regex]::Escape($user)+'(?:\\|\s|$)')}).Count; Loaded=@(Get-CimInstance Win32_UserProfile | Where-Object {$_.SID -eq $sid -and $_.Loaded}).Count; Hive=((Test-Path -LiteralPath ('Registry::HKEY_USERS\'+$sid)) -or (Test-Path -LiteralPath ('Registry::HKEY_USERS\'+$sid+'_Classes')))}
+        })
+        if ($rows.Count -ne @($d.Servers).Count) {throw 'Post-check incomplete'}
+        foreach($h in $d.Servers) {
+            $row=@($rows | Where-Object {$_.Server -ieq $h.Split('.')[0] -and $_.PSComputerName -ieq $h}); if ($row.Count -ne 1 -or $row[0].Disk -ne 0 -or $row[0].Redirect -ne 0 -or $row[0].Loaded -ne 0 -or $row[0].Hive -ne $false) {throw "Post-check state not clear: $h"}
+            if (@([RdsWts]::ListForProfileAudit($h) | Where-Object {$_.User -ieq $d.User -or $_.State -notin @(0,1,4) -or ([string]::IsNullOrWhiteSpace($_.User) -and $_.State -in @(0,4))}).Count -ne 0) {throw "Post-check WTS not clear: $h"}
+        }
+        $rpcPath='C:'+$selectedPath.Replace('/','\')
+        $a=Get-FSLogixSnapshot $targetHost $cred; $rpc=@(Get-FSLogixRpcFiles $targetHost | Where-Object {$_.Path -ieq $rpcPath}); $b=Get-FSLogixSnapshot $targetHost $cred
+        $ca=@($a.Rows | Where-Object {$_.Path -ieq $selectedPath}).Count; $cb=@($b.Rows | Where-Object {$_.Path -ieq $selectedPath}).Count
+        $postGate=Get-FSLogixAdmissionGate $d
+        if (-not $postGate.Ready) { throw 'Admission changed during recovery. Outcome requires manual verification; keep maintenance isolation.' }
+        $status=if ($ca -eq 0 -and $cb -eq 0 -and $rpc.Count -eq 0) {'RELEASED_OBSERVED'} else {'SMB_RESIDUE_OR_CHANGED'}
+        Write-FSLogixRecoveryLog $w "END; result=$status; Samba rows=$ca/$cb; RPC handles=$($rpc.Count); no NetFileClose"
+        return [pscustomobject]@{Status=$status; Log=$audit.Path}
+    } catch { Write-FSLogixRecoveryLog $w ('END; FAIL_OR_INCOMPLETE; ' + $_.Exception.GetType().FullName); throw "Recovery not confirmed: $($_.Exception.Message)`nAudit: $($audit.Path)" } finally {$w.Dispose()}
 }
 
 # --- ОКНО УПРАВЛЕНИЯ FSLOGIX (F7) ---
 $ShowFSLogixManager = {
     if (-not (Assert-FullAdmin)) { return }
+    if ($null -eq $script:fsSite) { [void][System.Windows.Forms.MessageBox]::Show(('FSLogix site: '+$script:fsSiteError),'Configuration required','OK','Warning'); return }
     $initialUser = ""
     if ($grid.SelectedRows.Count -gt 0) {
         $initialUser = [string]$grid.SelectedRows[0].Cells["Логин"].Value
@@ -1847,11 +2774,12 @@ $ShowFSLogixManager = {
         $cardFslogix.Invalidate()
     }
 
-    $cred = Get-FSLogixCredential $false
+    $cred = Get-FSLogixCredential $script:fslogixHost $false
     if (-not $cred) { return }
+    $fsState = @{ Credential = $cred; TotalHandles = 0; InvalidTimeCount = 0 }
 
     $fForm = New-Object System.Windows.Forms.Form
-    $fForm.Text = "FSLogix VHDX Lock Manager — ($script:fslogixHost)"
+    $fForm.Text = "FSLogix VHDX Monitor — recovery RC2 ($script:fslogixHost)"
     $fForm.Size = New-Object System.Drawing.Size(1160, 580)
     $fForm.StartPosition = "CenterParent"
     $fForm.BackColor = $clrBgMain
@@ -1860,7 +2788,7 @@ $ShowFSLogixManager = {
     $fForm.Add_HandleCreated({ [DarkUI]::UseImmersiveDarkMode($fForm.Handle) })
 
     $fTop = New-Object System.Windows.Forms.Panel
-    $fTop.Dock = "Top"; $fTop.Height = 58
+    $fTop.Dock = "Top"; $fTop.Height = 96
     $fTop.BackColor = $clrBgSurface
 
     $lblSrv = New-Object System.Windows.Forms.Label
@@ -1872,6 +2800,7 @@ $ShowFSLogixManager = {
     $txtSrv.BackColor = $clrBgCard; $txtSrv.ForeColor = $clrTextPrimary; $txtSrv.BorderStyle = "FixedSingle"
     $txtSrv.Location = New-Object System.Drawing.Point(115, 16); $txtSrv.Size = New-Object System.Drawing.Size(145, 25)
     $txtSrv.Text = $script:fslogixHost
+    $txtSrv.ReadOnly = $true
 
     $lblU = New-Object System.Windows.Forms.Label
     $lblU.Text = "Фильтр по логину:"
@@ -1884,10 +2813,17 @@ $ShowFSLogixManager = {
     $txtU.Text = $initialUser
 
     $btnScan   = New-ModernButton "⟳ Опросить сервер"                555 12 155 34 ([System.Drawing.Color]::FromArgb(37, 99, 235))  ([System.Drawing.Color]::FromArgb(59, 130, 246))
-    $btnUnlock = New-ModernButton "⚡ Разблокировать выбранный VHDX" 718 12 245 34 ([System.Drawing.Color]::FromArgb(185, 28, 28))  ([System.Drawing.Color]::FromArgb(239, 68, 68))
+    $btnUnlock = New-ModernButton "Причина блокировки VHDX" 718 12 245 34 ([System.Drawing.Color]::FromArgb(185, 28, 28))  ([System.Drawing.Color]::FromArgb(239, 68, 68))
     $btnCreds  = New-ModernButton "⚙ Пароль SSH"                     971 12 150 34 ([System.Drawing.Color]::FromArgb(51, 65, 85))   ([System.Drawing.Color]::FromArgb(71, 85, 105))
 
-    $fTop.Controls.AddRange(@($lblSrv, $txtSrv, $lblU, $txtU, $btnScan, $btnUnlock, $btnCreds))
+    $pilotButtonText = if ($script:fsSelectedDetachEnabled) { 'Unlock — отмонтировать' } else { 'Unlock — проверка допуска' }
+    $btnPilot = New-ModernButton $pilotButtonText 718 52 245 34 ([System.Drawing.Color]::FromArgb(51, 65, 85)) ([System.Drawing.Color]::FromArgb(71, 85, 105))
+    $lblPilot = New-Object System.Windows.Forms.Label
+    $lblPilot.Text = if ($script:fsSelectedDetachEnabled) { 'RC2: обслуживание одного SID; только штатное отмонтирование.' } else { 'RC2: диагностика; изменение рабочих VHDX запрещено.' }
+    $lblPilot.Location = New-Object System.Drawing.Point(16, 62); $lblPilot.AutoSize = $true
+    $lblPilot.ForeColor = $clrTextMuted
+    $btnUnlock.Enabled = $false
+    $fTop.Controls.AddRange(@($lblSrv, $txtSrv, $lblU, $txtU, $btnScan, $btnUnlock, $btnCreds, $btnPilot, $lblPilot))
 
     $fStatusPanel = New-Object System.Windows.Forms.Panel
     $fStatusPanel.Dock = "Bottom"; $fStatusPanel.Height = 32
@@ -1924,133 +2860,176 @@ $ShowFSLogixManager = {
 
     $script:locksTable = $null
 
+    $FilterLocks = {
+        if ($null -eq $script:locksTable) { return }
+        # Escape DataView LIKE metacharacters, including quotes and brackets.
+        $escaped = New-Object System.Text.StringBuilder
+        foreach ($ch in $txtU.Text.Trim().ToCharArray()) {
+            switch ([string]$ch) {
+                "'" { [void]$escaped.Append("''") }
+                '%' { [void]$escaped.Append('[%]') }
+                '*' { [void]$escaped.Append('[*]') }
+                '[' { [void]$escaped.Append('[[]') }
+                ']' { [void]$escaped.Append('[]]') }
+                default { [void]$escaped.Append($ch) }
+            }
+        }
+        $uFilter = $escaped.ToString()
+        if ($uFilter.Length -gt 0) {
+            $script:locksTable.DefaultView.RowFilter = "[Файл контейнера (VHDX)] LIKE '%$uFilter%' OR [Пользователь (по пути)] LIKE '%$uFilter%'"
+        } else { $script:locksTable.DefaultView.RowFilter = '' }
+        $lblFStatus.Text = "Открытых VHD/VHDX: $($script:locksTable.DefaultView.Count) из $($script:locksTable.Rows.Count); дескрипторов всего: $($fsState.TotalHandles) | Только чтение"
+        if ($fsState.InvalidTimeCount -gt 0) {
+            $lblFStatus.Text += " | Время Н/Д: $($fsState.InvalidTimeCount) дескр."
+        }
+    }
+
     $LoadLocks = {
         $curSrv = $txtSrv.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($curSrv)) { return }
-        if ($curSrv -ne $script:fslogixHost) {
-            Save-AppSettings $script:candidateBrokers $curSrv
-            $cardFslogix.ValueText = $script:fslogixHost
-            $cardFslogix.Invalidate()
-            $fForm.Text = "FSLogix VHDX Lock Manager — ($script:fslogixHost)"
-        }
-
-        $lblFStatus.Text = "Запрос блокировок Samba (smbstatus -L) на $curSrv..."
+        if (-not (Assert-FullAdmin)) { return }
+        $fGrid.DataSource = $null
+        $script:locksTable = $null
+        $fsState.TotalHandles = 0
+        $fsState.InvalidTimeCount = 0
+        $btnScan.Enabled = $false
+        $btnCreds.Enabled = $false
+        $btnUnlock.Enabled = $false
+        $btnPilot.Enabled = $false
+        $lblFStatus.ForeColor = $clrAccentBlue
+        $lblFStatus.Text = "Запрос Samba JSON на $curSrv..."
         $fForm.Refresh()
-
-        $bashLines = @(
-            'smbstatus -L -n 2>/dev/null | awk ''NR>3 && NF>=6 && ($0 ~ /\.vhdx|\.VHDX|\.vhd|\.lock|\.meta/) {'
-            '    pid=$1; rw=$4;'
-            '    match($0, /[A-Z][a-z]{2}[ ]+[A-Z][a-z]{2}[ ]+[0-9]+[ ]+[0-9:]+[ ]+[0-9]{4}/);'
-            '    if (RSTART > 0) {'
-            '        fpath = substr($0, 1, RSTART-1);'
-            '        sub(/^[0-9]+[ ]+[0-9]+[ ]+[A-Z0-9_]+[ ]+[A-Z0-9_]+[ ]+[A-Z0-9_]+[ ]+/, "", fpath);'
-            '        gsub(/[ ]+$/, "", fpath);'
-            '        ltime = substr($0, RSTART, RLENGTH);'
-            '        print pid "|" rw "|" fpath "|" ltime'
-            '    }'
-            '}'''
-        )
-        $bashScript = $bashLines -join "`n"
-
         try {
-            $rawOut = Invoke-RemoteSsh $curSrv $bashScript $cred
+            $snapshot = Get-FSLogixSnapshot $curSrv $fsState.Credential
             $dt = New-Object System.Data.DataTable
             [void]$dt.Columns.Add("PID (smbd)", [string])
             [void]$dt.Columns.Add("Пользователь (по пути)", [string])
             [void]$dt.Columns.Add("Режим", [string])
             [void]$dt.Columns.Add("Файл контейнера (VHDX)", [string])
-            [void]$dt.Columns.Add("Время блокировки", [string])
-
-            if (-not [string]::IsNullOrWhiteSpace($rawOut)) {
-                foreach ($line in ($rawOut -split "`r?`n")) {
-                    if ([string]::IsNullOrWhiteSpace($line) -or ($line -notmatch '\|')) { continue }
-                    $parts = $line.Split('|')
-                    if ($parts.Count -ge 3) {
-                        $pidVal  = $parts[0].Trim()
-                        $rwVal   = $parts[1].Trim()
-                        $fileVal = $parts[2].Trim()
-                        $timeVal = if ($parts.Count -ge 4) { $parts[3].Trim() } else { "" }
-
-                        $guessedUser = ""
-                        if ($fileVal -match 'Profile_([^\\/\.]+)') { $guessedUser = $Matches[1] }
-                        elseif ($fileVal -match '([^\\/]+)\.vhdx') { $guessedUser = $Matches[1] }
-
-                        $r = $dt.NewRow()
-                        $r["PID (smbd)"]             = $pidVal
-                        $r["Пользователь (по пути)"] = $guessedUser
-                        $r["Режим"]                  = $rwVal
-                        $r["Файл контейнера (VHDX)"] = $fileVal
-                        $r["Время блокировки"]       = $timeVal
-                        $dt.Rows.Add($r)
-                    }
-                }
+            [void]$dt.Columns.Add("Время открытия", [string])
+            [void]$dt.Columns.Add("Дескрипторы", [int])
+            [void]$dt.Columns.Add("Макс. VHDX/PID", [int])
+            foreach ($record in $snapshot.Rows) {
+                $r = $dt.NewRow()
+                $r["PID (smbd)"] = ($record.Pids -join ', ')
+                $r["Пользователь (по пути)"] = $record.User
+                $r["Режим"] = $record.Mode
+                $r["Файл контейнера (VHDX)"] = $record.Path
+                $r["Время открытия"] = $record.OpenedAt
+                $r["Дескрипторы"] = $record.HandleCount
+                $r["Макс. VHDX/PID"] = $record.MaxContainersPerPid
+                [void]$dt.Rows.Add($r)
             }
-
+            $fsState.TotalHandles = $snapshot.HandleCount
+            $fsState.InvalidTimeCount = $snapshot.InvalidTimeCount
             $script:locksTable = $dt
             $fGrid.DataSource = $script:locksTable.DefaultView
-            if ($fGrid.Columns.Contains("PID (smbd)")) { $fGrid.Columns["PID (smbd)"].FillWeight = 45 }
-            if ($fGrid.Columns.Contains("Режим")) { $fGrid.Columns["Режим"].FillWeight = 45 }
-            if ($fGrid.Columns.Contains("Пользователь (по пути)")) { $fGrid.Columns["Пользователь (по пути)"].FillWeight = 75 }
-
+            $fGrid.Columns["PID (smbd)"].FillWeight = 55
+            $fGrid.Columns["Пользователь (по пути)"].FillWeight = 75
+            $fGrid.Columns["Режим"].FillWeight = 70
+            $fGrid.Columns["Файл контейнера (VHDX)"].FillWeight = 215
+            $fGrid.Columns["Время открытия"].FillWeight = 100
+            $fGrid.Columns["Дескрипторы"].FillWeight = 45
+            $fGrid.Columns["Макс. VHDX/PID"].FillWeight = 65
             & $FilterLocks
+            $btnUnlock.Enabled = ($dt.Rows.Count -gt 0)
         } catch {
-            $lblFStatus.Text = "Ошибка SSH: $($_.Exception.Message)"
-            [System.Windows.Forms.MessageBox]::Show("Не удалось выполнить команду на $curSrv :`n$($_.Exception.Message)", "Ошибка подключения SSH", "OK", "Error")
+            # Never display a stale or empty result as a successful poll.
+            $fGrid.DataSource = $null
+            $script:locksTable = $null
+            $fsState.TotalHandles = 0
+            $fsState.InvalidTimeCount = 0
+            $lblFStatus.Text = "Ошибка опроса — состояние VHD/VHDX неизвестно."
+            [void][System.Windows.Forms.MessageBox]::Show("Не удалось прочитать Samba JSON на $curSrv :`n$($_.Exception.Message)", "FSLogix", "OK", "Error")
+        } finally {
+            $btnScan.Enabled = $true
+            $btnCreds.Enabled = $true
+            $btnPilot.Enabled = ($txtSrv.Text.Trim() -ieq $script:fsSite.RecoveryHost -and $null -ne $script:locksTable -and $script:locksTable.Rows.Count -gt 0)
         }
-    }
-
-    $FilterLocks = {
-        if (-not $script:locksTable) { return }
-        $uFilter = $txtU.Text.Trim().Replace("'", "''")
-        if (-not [string]::IsNullOrWhiteSpace($uFilter)) {
-            $script:locksTable.DefaultView.RowFilter = "[Файл контейнера (VHDX)] LIKE '%$uFilter%' OR [Пользователь (по пути)] LIKE '%$uFilter%'"
-        } else {
-            $script:locksTable.DefaultView.RowFilter = ""
-        }
-        $lblFStatus.Text = "Найдено блокировок VHDX: $($script:locksTable.DefaultView.Count) (всего открыто на сервере: $($script:locksTable.Rows.Count))"
     }
 
     $txtU.Add_TextChanged($FilterLocks)
     $btnScan.Add_Click($LoadLocks)
-
     $btnCreds.Add_Click({
-        $newCred = Request-FSLogixCredentials
+        $newCred = Request-FSLogixCredentials ($txtSrv.Text.Trim())
         if ($newCred) {
-            $cred = $newCred
+            $fsState.Credential = $newCred
             & $LoadLocks
         }
     })
-
     $btnUnlock.Add_Click({
-        if ($fGrid.SelectedRows.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("Выберите одну или несколько строк с заблокированным VHDX.", "Разблокировка", "OK", "Information")
+        if (-not (Assert-FullAdmin)) { return }
+        if ($fGrid.SelectedRows.Count -ne 1) {
+            [void][System.Windows.Forms.MessageBox]::Show('Выберите один контейнер.', 'RPC (read only)', 'OK', 'Information')
             return
         }
-
-        $pidsToKill = @()
-        $filesList  = @()
-        foreach ($selRow in $fGrid.SelectedRows) {
-            $p = [string]$selRow.Cells["PID (smbd)"].Value
-            $f = [string]$selRow.Cells["Файл контейнера (VHDX)"].Value
-            if ($p -match '^\d+$' -and ($pidsToKill -notcontains $p)) { $pidsToKill += $p }
-            $filesList += $f
-        }
-
-        if ($pidsToKill.Count -eq 0) { return }
-
-        $curSrv = $txtSrv.Text.Trim()
-        $msg = "Снять блокировку контейнера FSLogix на сервере $curSrv?`n`nБудут принудительно закрыты процессы smbd (PID: $($pidsToKill -join ', ')) для файлов:`n" + ($filesList -join "`n")
-        if ([System.Windows.Forms.MessageBox]::Show($msg, "Подтверждение разблокировки FSLogix", "YesNo", "Warning") -eq "Yes") {
+        $selectedPath = [string]$fGrid.SelectedRows[0].Cells['Файл контейнера (VHDX)'].Value
+        $btnUnlock.Enabled = $false
+        $btnScan.Enabled = $false
+        $btnCreds.Enabled = $false
+        $btnPilot.Enabled = $false
+        $auditStarted = [DateTimeOffset]::UtcNow
+        try {
+            $lblFStatus.Text = "Проверка $($script:fsExpectedHosts.Count) RDSH, Samba и RPC (только чтение)..."
+            $fForm.Refresh()
+            $diag = Get-FSLogixSafetyDiagnostic ($txtSrv.Text.Trim()) $fsState.Credential $selectedPath
+            $auditStatus = $diag.Status
             try {
-                $killCmd = "kill -9 " + ($pidsToKill -join " ") + " 2>/dev/null; echo OK"
-                [void](Invoke-RemoteSsh $curSrv $killCmd $cred)
-                [System.Windows.Forms.MessageBox]::Show("Блокировка успешно снята (PID: $($pidsToKill -join ', ')).`nПользователь может подключаться к RDS.", "Успешно", "OK", "Information")
-                & $LoadLocks
+                $reportPath = Save-FSLogixDiagnosticReport ($txtSrv.Text.Trim()) $selectedPath $auditStarted $auditStatus $diag.Report
+                $reportFooter = "`r`n`r`nDiagnostic report saved: $reportPath"
             } catch {
-                [System.Windows.Forms.MessageBox]::Show("Ошибка при снятии блокировки:`n$($_.Exception.Message)", "Ошибка", "OK", "Error")
+                $reportFooter = "`r`n`r`nWARNING: diagnostic report NOT saved. $($_.Exception.Message)"
             }
+            $reportForm = New-Object System.Windows.Forms.Form
+            $reportForm.Text = 'FSLogix recovery triage — ' + $diag.Status
+            $reportForm.Size = New-Object System.Drawing.Size(1000,700)
+            $reportForm.StartPosition = 'CenterParent'
+            $reportBox = New-Object System.Windows.Forms.TextBox
+            $reportBox.Multiline = $true; $reportBox.ReadOnly = $true; $reportBox.ScrollBars = 'Both'; $reportBox.WordWrap = $false
+            $reportBox.Dock = 'Fill'; $reportBox.Font = New-Object System.Drawing.Font('Consolas',10)
+            $reportBox.Text = $diag.Report + $reportFooter
+            $reportForm.Controls.Add($reportBox)
+            try { [void]$reportForm.ShowDialog($fForm) } finally { $reportForm.Dispose() }
+        } catch {
+            $auditException = $_.Exception
+            # Do not persist arbitrary exception text (it may contain sensitive transport data).
+            try {
+                $failureReport = 'Diagnostic did not complete. Exception type: ' + $auditException.GetType().FullName
+                $failurePath = Save-FSLogixDiagnosticReport ($txtSrv.Text.Trim()) $selectedPath $auditStarted 'ERROR' $failureReport
+                $failureFooter = "`r`n`r`nDiagnostic report saved: $failurePath"
+            } catch { $failureFooter = "`r`n`r`nWARNING: diagnostic report NOT saved." }
+            [void][System.Windows.Forms.MessageBox]::Show(($auditException.Message + $failureFooter), 'RPC (read only)', 'OK', 'Error')
+        } finally {
+            & $LoadLocks
         }
     })
+    $btnPilot.Add_Click({
+        if (-not (Assert-FullAdmin)) { return }
+        if ($fGrid.SelectedRows.Count -ne 1) { [void][System.Windows.Forms.MessageBox]::Show($fForm,'Выберите один профиль.','Unlock','OK','Information'); return }
+        $selectedPath=[string]$fGrid.SelectedRows[0].Cells['Файл контейнера (VHDX)'].Value
+        $btnPilot.Enabled=$false; $btnUnlock.Enabled=$false; $btnScan.Enabled=$false; $btnCreds.Enabled=$false
+        try {
+            $lblFStatus.Text="Unlock: проверка выбранного профиля на $($script:fsExpectedHosts.Count) RDSH..."; $fForm.Refresh()
+            $d=Get-FSLogixSafetyDiagnostic ($txtSrv.Text.Trim()) $fsState.Credential $selectedPath
+            $reasons=@(Get-FSLogixDetachBlockers $d)
+            $gateText='Проверка изоляции не требуется: состояние уже запрещает отмонтирование.'
+            if ($reasons.Count -eq 0) {
+                try { $g=Get-FSLogixAdmissionGate $d; $gateText="Прямой запрет локального и RDP-входа: $((@($script:fsExpectedHosts).Count-@($g.Missing).Count))/$(@($script:fsExpectedHosts).Count); DC: $($g.DCCount). Не подтверждено на: $($g.Missing -join ', '); активная учётная запись на DC: $($g.EnabledDCs -join ', ')"; if (-not $g.Ready) { $reasons+= 'Не подтверждена временная изоляция конкретного пользователя.' } } catch { $reasons+='Проверка изоляции не завершена.'; $gateText=$_.Exception.Message }
+            }
+            if ($reasons.Count -gt 0) {
+                $message="Профиль: $($d.Account)`r`nСтатус: $($d.Status)`r`n`r`n"+($reasons -join "`r`n")+"`r`n`r`n$gateText`r`n`r`nИзменений не выполнено."
+                [void][System.Windows.Forms.MessageBox]::Show($fForm,$message,'Unlock запрещён','OK','Warning'); return
+            }
+            if (-not $script:fsSelectedDetachEnabled) { [void][System.Windows.Forms.MessageBox]::Show($fForm,"Проверяемые условия допуска выполнены. Для штатного отмонтирования требуется запуск с параметром -RecoverySid и согласованное окно обслуживания. Прямой SMB-доступ должен быть исключён независимо.`r`n`r`n$gateText",'Unlock — только диагностика','OK','Information'); return }
+            $answer=[System.Windows.Forms.MessageBox]::Show($fForm,"Отмонтировать только $($d.UNC) на $($d.MountHosts[0])?`r`n`r`nПодтвердите, что согласовано окно обслуживания именно этого SID и независимо исключены новые входы, прямые SMB-подключения (включая ранее открытые соединения) и другие способы доступа к этому профилю. Изоляция сохраняется до завершения и проверки результата. Программа не может доказать SMB-изоляцию. Проверки не атомарны. Принудительного закрытия SMB не будет.`r`n`r`n$gateText",'Штатное восстановление VHDX','YesNo','Warning',[System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            $lblFStatus.Text='Повторная проверка и штатное отмонтирование...'; $fForm.Refresh()
+            $r=Invoke-FSLogixSelectedDetach ($txtSrv.Text.Trim()) $fsState.Credential $selectedPath $d
+            [void][System.Windows.Forms.MessageBox]::Show($fForm,($r.Status+"`r`n"+$r.Log+"`r`nИзоляция не снимается автоматически."),'Результат восстановления','OK','Information')
+        } catch { [void][System.Windows.Forms.MessageBox]::Show($fForm,$_.Exception.Message,'Unlock — не подтверждён','OK','Error') }
+        finally { & $LoadLocks }
+    })
+    # Production NetFileClose remains disabled; no test-only functions retained.
 
     $fForm.Add_Shown($LoadLocks)
     [void]$fForm.ShowDialog($form)
@@ -2417,6 +3396,8 @@ $btnShadowView.Add_Click({ Start-SilentShadow $false })
 $miShadowCtrl.Add_Click({ Start-SilentShadow $true })
 $miShadowView.Add_Click({ Start-SilentShadow $false })
 
+$btnTelemetry.Add_Click($ShowRdsTelemetry)
+$miTelemetry.Add_Click($ShowRdsTelemetry)
 $btnNodes.Add_Click($ShowNodesManager)
 $miNodesMgr.Add_Click($ShowNodesManager)
 
@@ -2577,6 +3558,7 @@ $form.Add_KeyDown({
 
     if ($e.Control) {
         switch ($e.KeyCode) {
+            "M" { & $ShowRdsTelemetry; $e.Handled = $true; $e.SuppressKeyPress = $true }
             "F" {
                 $txtSearch.Focus()
                 $txtSearch.SelectAll()

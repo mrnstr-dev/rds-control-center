@@ -2,29 +2,29 @@
   "SchemaVersion": 3,
   "FullAdminSid": "S-1-5-21-111111111-222222222-333333333-1001",
   "Brokers": [
-    "broker-a.example.invalid",
-    "broker-b.example.invalid"
+    "broker-a.example.test",
+    "broker-b.example.test"
   ],
   "BranchRoles": [
     {
       "GroupSid": "S-1-5-21-111111111-222222222-333333333-1002",
       "Brokers": [
-        "broker-a.example.invalid"
+        "broker-a.example.test"
       ]
     }
   ],
   "DeveloperSid": "S-1-5-21-111111111-222222222-333333333-1003",
   "Farms": [
     {
-      "Broker": "broker-a.example.invalid",
+      "Broker": "broker-a.example.test",
       "Hosts": [
-        "host-1.example.invalid"
+        "session1.example.test"
       ]
     },
     {
-      "Broker": "broker-b.example.invalid",
+      "Broker": "broker-b.example.test",
       "Hosts": [
-        "host-2.example.invalid"
+        "session2.example.test"
       ]
     }
   ]

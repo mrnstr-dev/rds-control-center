@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RDS &amp; FSLogix Control Center" Manufacturer="IT Administration Tools" Version="5.0.1" UpgradeCode="8D2FCBE5-6EA0-4C1D-9F3C-237B54F6A58A" Scope="perMachine" Language="1033" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="RDSManager.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <!-- Create regular shortcuts pointing to installed files, not advertised shortcuts. -->
+    <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RDSControlCenter">
+        <Component Id="AppExe" Guid="*" Bitness="always64">
+          <File Id="MainExe" Source="dist\RDSManager.exe" KeyPath="yes">
+            <Shortcut Id="StartMenuApp" Directory="ProgramMenuFolder" Name="RDS &amp; FSLogix Control Center" Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Component Id="Readme" Guid="*" Bitness="always64">
+          <File Id="ReadmeFile" Source="README.md" KeyPath="yes" />
+        </Component>
+        <Directory Id="ExamplesFolder" Name="examples">
+          <Component Id="RbacExample" Guid="*" Bitness="always64"><File Id="RbacExampleFile" Source="config\rbac.example.json" KeyPath="yes" /></Component>
+          <Component Id="FSLogixExample" Guid="*" Bitness="always64"><File Id="FSLogixExampleFile" Source="config\fslogix-site.example.json" KeyPath="yes" /></Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Main" Title="RDS Control Center" Level="1">
+      <ComponentRef Id="AppExe" /><ComponentRef Id="Readme" /><ComponentRef Id="RbacExample" /><ComponentRef Id="FSLogixExample" />
+    </Feature>
+  </Package>
+</Wix>

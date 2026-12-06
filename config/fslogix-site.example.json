@@ -1,0 +1,30 @@
+{
+  "SchemaVersion": 1,
+  "DomainDns": "example.test",
+  "DomainNetbios": "EXAMPLE",
+  "DomainSid": "S-1-5-21-111111111-222222222-333333333",
+  "Controllers": [
+    "dc1.example.test"
+  ],
+  "SshHosts": [
+    "192.0.2.10",
+    "storage.example.test"
+  ],
+  "DefaultHost": "192.0.2.10",
+  "RecoveryHost": "192.0.2.10",
+  "ProfileShare": "profiles",
+  "SambaRoot": "/mnt/profiles",
+  "ProfileUnc": "\\\\storage.example.test\\profiles",
+  "RecoveryOperator": "EXAMPLE\\recovery.operator",
+  "RecoveryOperatorSid": "S-1-5-21-111111111-222222222-333333333-1010",
+  "Rdsh": [
+    {
+      "Host": "session1.example.test",
+      "IP": "192.0.2.20"
+    },
+    {
+      "Host": "session2.example.test",
+      "IP": "192.0.2.21"
+    }
+  ]
+}

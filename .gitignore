@@ -1,18 +1,28 @@
-﻿# Скомпилированные бинарники (собираются через build.ps1 или GitHub Actions)
+# Build artifacts
+/dist/
 *.exe
-
-# Учетные данные DPAPI и выгрузки
+*.msi
+*.wixpdb
+# Private runtime and deployment data
+rbac.json
+fslogix-site.json
+settings.json
+infrastructure.json
+*PRIVATE*
 *cred*.xml
 *.clixml
 *.csv
 *.log
+*Diagnostics*/
+*Backups*/
 
-# Системные файлы
+# Local editor and temporary files
 .vscode/
 .idea/
 Thumbs.db
-
-# Private deployment policy (never commit real infrastructure)
-rbac.json
-settings.json
-infrastructure.json
+*.user
+*.pfx
+*.p12
+*.pem
+*.key
+.env
